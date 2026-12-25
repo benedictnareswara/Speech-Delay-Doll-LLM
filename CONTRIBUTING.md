@@ -1,59 +1,65 @@
 # Contributing
 
-Thanks for your interest in SpeechLLM! This guide covers how to set up the project for development and how to contribute changes.
+How to set up SpeechLLM for development and how to submit a change.
 
 ## Development setup
 
 ### Prerequisites
 
 - Python 3.10 or newer
-- An Orange Pi Zero 3 is **not** required — the core routing logic runs on any machine
+- An Orange Pi Zero 3 is **not** required — everything except the DFPlayer and GPIO code runs on a laptop
 
 ### Clone and install
 
 ```bash
 git clone https://github.com/benedictnareswara/Speech-Delay-Doll-LLM.git
 cd Speech-Delay-Doll-LLM
-python3.12 -m venv .venv && source .venv/bin/activate
-pip install -e packages/speechllm-core
-pip install pytest ruff
+python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
 ```
 
-Install the device package only if you're working on Orange Pi–specific code:
+This installs both packages from the checkout, with pytest and ruff.
+
+### Try it without a doll
 
 ```bash
-pip install -e packages/speechllm-device
+python tools/demo.py ma susu lalala      # as if these sounds had been recognized
+python setup_models.py                   # once: downloads the VAD and Whisper models
+python tools/demo.py --wav clip.wav      # a recording, through VAD and Whisper
+python -m speechllm_device --dry-run     # your microphone; phrases are logged, not played
 ```
+
+On Linux the last one also needs PortAudio: `sudo apt install libportaudio2`.
+
+`.env.example` lists every setting and how to change it.
 
 ### Run the tests
 
 ```bash
-pytest tests/ -q
+pytest -q
 ```
 
-Hardware-dependent tests are marked and skipped by default:
-
-```bash
-pytest tests/ -q -m "not hardware"   # skip hardware tests (default)
-pytest tests/ -q -m hardware         # run only hardware tests (on the device)
-```
+The tests use fakes for the microphone, the DFPlayer and Whisper, so they need no hardware and no models. On the device, `deploy/orangepi/doctor.sh` checks the real parts.
 
 ### Lint
 
 ```bash
 ruff check .
-ruff format --check .
 ```
+
+The code is not formatted with `ruff format`; running it would rewrite most files.
+
+CI runs these checks, `python tools/verify_bank.py` and `shellcheck --severity=error deploy/orangepi/*.sh` on every pull request.
 
 ## Project structure
 
 ```
 packages/speechllm-core/     Pure logic: detection, routing, phrase bank (zero dependencies)
 packages/speechllm-device/   Orange Pi application: capture, VAD, STT, pipeline, hardware
-tools/                       Build-time utilities: render_bank, verify_bank, bench_device
+tools/                       Laptop tools: demo, render_bank, verify_bank; bench_device for the Pi
 deploy/orangepi/             Installer, diagnostics, systemd unit, wiring reference
 assets/bank/manifest.json    Index of what's on the DFPlayer SD card
-tests/                       All tests (unit + integration)
+tests/                       All tests
 ```
 
 `speechllm-core` has **no third-party dependencies** — keep it that way. This is a deliberate constraint: the device may not have a compiler, and this package must build everywhere.
@@ -94,14 +100,13 @@ Every response must be **≤10 words**. The test suite enforces this across the 
 - Use type hints for function signatures
 - Keep `speechllm-core` dependency-free
 - All therapy phrases are in Indonesian
-- Run `ruff check .` and `pytest tests/ -q` before committing
 
 ## Submitting changes
 
 1. Fork the repository
 2. Create a branch from `main`
 3. Make your changes and add tests if applicable
-4. Run `pytest tests/ -q` and `ruff check .`
+4. Run `pytest -q` and `ruff check .`
 5. Open a pull request with a clear description of what changed and why
 
 ## Reporting issues
