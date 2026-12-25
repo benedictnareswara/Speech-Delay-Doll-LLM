@@ -9,6 +9,13 @@ Startup order matters. Models load before the DFPlayer is opened so a missing
 ONNX file fails fast, and the phrase bank is validated against templates.py
 before the first sound plays — a stale SD card means the child hears the wrong
 response to their sound, which is worse than refusing to start.
+
+Exit codes, which speechllm.service acts on:
+
+    0  asked to stop (SIGTERM or Ctrl-C)
+    1  something failed that a restart may cure: a USB device missing or
+       unplugged, or the recognizer failing repeatedly
+    2  a person has to fix it: no models, or a phrase bank that does not match
 """
 
 from __future__ import annotations
@@ -19,12 +26,16 @@ import signal
 import sys
 import time
 from types import FrameType
+from typing import NoReturn
 
 from speechllm_core.bank.manifest import BankManifest, BankMismatchError
 from speechllm_core.routing.router import SemanticRouter
 from speechllm_core.settings import settings
 
 logger = logging.getLogger("speechllm")
+
+EXIT_RETRY = 1
+EXIT_NEEDS_FIXING = 2
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -66,6 +77,16 @@ def _build_sink(dry_run: bool, manifest: BankManifest):
     return DFPlayerSink(player, manifest, busy, playback_timeout_s=settings.playback_timeout_s)
 
 
+def _stop(signum: int, _frame: FrameType | None) -> NoReturn:
+    """Turn a shutdown signal into an exception.
+
+    Raising interrupts the waits for audio and for playback. Whisper is native
+    code, so there it takes effect when the current call returns.
+    """
+    logger.info("%s: stopping", signal.Signals(signum).name)
+    raise SystemExit(0)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="speechllm-device")
     parser.add_argument("--dry-run", action="store_true", help="log responses instead of playing")
@@ -83,26 +104,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{index:>4}  {rate:>10}  {name}")
         return 0
 
-    logger.info("═" * 62)
-    logger.info("  SpeechLLM Device — Terapi Wicara")
-    logger.info("═" * 62)
-
     # ── Phrase bank ──────────────────────────────────────────
     try:
         manifest = BankManifest.load(settings.bank_manifest)
         manifest.require_valid()
-        logger.info(
-            "✅ Phrase bank: %d tracks, voice=%s, rendered %s",
-            len(manifest.tracks), manifest.voice, manifest.rendered_at or "unknown",
-        )
     except FileNotFoundError:
         logger.error(
             "No phrase bank at %s. Run: python tools/render_bank.py", settings.bank_manifest
         )
-        return 2
+        return EXIT_NEEDS_FIXING
     except BankMismatchError as e:
         logger.error("%s", e)
-        return 2
+        return EXIT_NEEDS_FIXING
+    logger.info(
+        "Phrase bank: %d tracks, voice=%s, rendered %s",
+        len(manifest.tracks), manifest.voice, manifest.rendered_at or "unknown",
+    )
 
     # ── Models ───────────────────────────────────────────────
     from speechllm_device.input.stt import WhisperRecognizer
@@ -111,14 +128,16 @@ def main(argv: list[str] | None = None) -> int:
     warm_start = time.monotonic()
     try:
         vad = SileroVAD(str(settings.vad_model_path))
-        logger.info("✅ Silero VAD loaded")
-    except Exception as e:  # noqa: BLE001
-        logger.error("Could not load Silero VAD from %s: %s", settings.vad_model_path, e)
-        logger.error("Run: python setup_models.py")
-        return 2
+        recognizer = WhisperRecognizer()
+    except Exception as e:  # noqa: BLE001 - every library here has its own
+        logger.error("Could not load the models: %s", e)
+        logger.error("With a network connection, run: python setup_models.py")
+        return EXIT_NEEDS_FIXING
+    logger.info("Models loaded in %.1fs", time.monotonic() - warm_start)
 
-    recognizer = WhisperRecognizer()
-    logger.info("✅ Models warm in %.1fs", time.monotonic() - warm_start)
+    # Until here the default action, dying at once, is the right one.
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
 
     # ── Audio out ────────────────────────────────────────────
     try:
@@ -127,38 +146,35 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Could not open the audio sink: %s", e)
         logger.error("Check the DFPlayer wiring, that %s exists, and that you are "
                      "in the 'dialout' group.", settings.dfplayer_port)
-        return 2
+        return EXIT_RETRY
 
     # ── Capture + run ────────────────────────────────────────
     from speechllm_device.input.capture import AudioCapture, AudioDeviceError
+    from speechllm_device.pipeline.interaction_log import InteractionLog
     from speechllm_device.pipeline.orchestrator import Orchestrator
 
-    router = SemanticRouter()
+    log = None
+    if settings.interaction_log_enabled:
+        log = InteractionLog(
+            settings.interaction_log, max_bytes=settings.interaction_log_max_kb * 1024
+        )
+        logger.info("Transcripts are kept in %s", settings.interaction_log)
 
     try:
-        capture = AudioCapture()
+        with AudioCapture() as capture:
+            Orchestrator(capture, vad, recognizer, SemanticRouter(), sink, log=log).run()
+        logger.error("Audio capture ended")
     except AudioDeviceError as e:
         logger.error("%s", e)
-        logger.error("Run with --list-devices, then set AUDIO_INPUT_DEVICE.")
-        sink.close()
-        return 2
-
-    orchestrator = Orchestrator(capture, vad, recognizer, router, sink)
-
-    def _shutdown(signum: int, _frame: FrameType | None) -> None:
-        logger.info("Signal %d — shutting down", signum)
-        orchestrator.stop()
-
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
-
-    try:
-        with capture:
-            orchestrator.run()
+        logger.error("To see the inputs: python -m speechllm_device --list-devices")
+    except Exception:
+        logger.exception("Stopping after an unexpected error")
     finally:
+        # A second signal must not cut this short and leave a phrase playing.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         sink.close()
-
-    return 0
+    return EXIT_RETRY
 
 
 if __name__ == "__main__":

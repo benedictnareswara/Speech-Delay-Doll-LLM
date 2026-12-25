@@ -11,12 +11,16 @@ from speechllm_device.hardware.dfplayer import (
     CMD_RESET,
     CMD_SET_VOLUME,
     FRAME_SIZE,
+    NOTIFY_ACK,
     NOTIFY_ERROR,
+    NOTIFY_INIT_DONE,
     NOTIFY_TRACK_FINISHED,
+    DFPlayer,
     build_frame,
     checksum,
     folder_file_param,
     parse_frame,
+    take_frames,
 )
 
 
@@ -125,3 +129,58 @@ class TestParsing:
         parsed = parse_frame(bytes(corrupted))
         assert parsed is not None
         assert parsed.cmd == NOTIFY_TRACK_FINISHED
+
+
+class TestReceiving:
+    def test_noise_costs_only_the_bytes_it_touched(self):
+        # 0x7E inside the noise looks like the start of a frame.
+        good = build_frame(NOTIFY_ERROR, 0x06)
+        buffer = bytearray(b"\x00\x7e\x12" + good + good)
+        assert [f.param for f in take_frames(buffer)] == [6, 6]
+        assert not buffer
+
+    def test_a_partial_frame_waits_for_its_other_half(self):
+        frame = build_frame(NOTIFY_TRACK_FINISHED, 3)
+        buffer = bytearray(frame[:4])
+        assert take_frames(buffer) == []
+        buffer += frame[4:]
+        assert [f.param for f in take_frames(buffer)] == [3]
+
+
+class FakeSerial:
+    """A module that sends `replies[n]` during the nth read."""
+
+    def __init__(self, *replies: bytes):
+        self._replies = list(replies)
+        self.in_waiting = 0
+
+    def write(self, data):
+        pass
+
+    def flush(self):
+        pass
+
+    def read(self, size):
+        return self._replies.pop(0) if self._replies else b""
+
+
+def _player(*replies: bytes) -> DFPlayer:
+    player = DFPlayer("fake", boot_delay_s=0)
+    player._serial = FakeSerial(*replies)
+    return player
+
+
+class TestTransport:
+    def test_error_arriving_after_the_play_command_is_reported(self, caplog):
+        # The module searches the card first, so the report misses the read that
+        # follows the command.
+        player = _player(b"", b"", build_frame(NOTIFY_ERROR, 0x06))
+        player.play(1, 7)
+        assert "not found" not in caplog.text
+        player.poll()
+        player.poll()
+        assert "not found" in caplog.text
+
+    def test_reset_is_answered_only_by_what_follows_it(self):
+        assert _player(build_frame(NOTIFY_ACK), b"", b"").reset() is False
+        assert _player(b"", b"", build_frame(NOTIFY_INIT_DONE, 2)).reset() is True

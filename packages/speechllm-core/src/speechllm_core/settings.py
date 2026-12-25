@@ -174,6 +174,21 @@ class Settings:
     )
     # "null" | "dfplayer"
     audio_sink: str = field(default_factory=lambda: _env_str("AUDIO_SINK", "null"))
+    # A cough, the TV or adults talking reach the same "say something" prompts as
+    # a child's unclear sound. After this many in a row the device stays silent
+    # until it recognises a sound or none has arrived for noise_quiet_s.
+    # 0 always answers.
+    noise_prompt_limit: int = field(default_factory=lambda: _env_int("NOISE_PROMPT_LIMIT", 5))
+    noise_quiet_s: float = field(default_factory=lambda: _env_float("NOISE_QUIET_S", 30.0))
+    # Transcripts of what was heard, never audio. Rotated at the size limit with
+    # one older file kept, so at most twice that is on disk.
+    interaction_log_enabled: bool = field(
+        default_factory=lambda: _env_str("INTERACTION_LOG_ENABLED", "1").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    interaction_log_max_kb: int = field(
+        default_factory=lambda: _env_int("INTERACTION_LOG_MAX_KB", 1024)
+    )
     interaction_log: Path = field(
         default_factory=lambda: _env_path(
             "INTERACTION_LOG", REPO_ROOT / "logs" / "interactions.jsonl"
