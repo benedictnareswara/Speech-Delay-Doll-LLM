@@ -83,6 +83,8 @@ python tools/verify_bank.py
 
 `tests/test_bank.py` enforces that all three tables stay in sync.
 
+The optional `sounds` recognizer also has to learn the new label: add it to `SPOKEN` in `tools/eval_recognition.py`, generate the clips again and run `tools/train_sounds.py`. A test fails until its labels match the tables.
+
 ### Editing a therapy phrase
 
 Modify the template text in `routing/templates.py`, then re-render only the changed phrase:

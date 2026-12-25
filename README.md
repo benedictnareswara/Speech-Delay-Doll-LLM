@@ -65,7 +65,7 @@ There are two recognizers, chosen with `RECOGNIZER`:
 
 The first three columns cover 480 clips of the 20 sounds. The mistakes were counted on 147 other words and 70 adult sentences.
 
-**These are synthetic adult voices, not children.** The clips come from 19 text-to-speech voices, some raised in pitch, some with added room noise. Each voice was scored by a classifier that had never heard it or its close relatives, but real toddlers will be harder. `sounds` stays optional until someone has tried it on recordings of real children. To do that, sort 16 kHz mono WAV files into folders by label and run:
+**These are synthetic adult voices, not children.** The clips come from 20 text-to-speech voices, some raised in pitch, some with added room noise. Each voice was scored by a classifier that had never heard it or its close relatives, but real toddlers will be harder. `sounds` stays optional until someone has tried it on recordings of real children. To do that, sort 16 kHz mono WAV files into folders by label and run:
 
 ```bash
 python tools/eval_recognition.py run recordings/                     # recordings/MA/child01/03.wav
