@@ -9,18 +9,24 @@ Two device realities this has to absorb:
 * **USB microphones often refuse 16 kHz.** Most cheap capsules advertise only
   44.1/48 kHz. Set `AUDIO_CAPTURE_RATE=48000` and frames are captured at that
   rate and resampled down here, so everything downstream still sees clean
-  16 kHz. Resampling with soxr costs well under a millisecond per frame.
+  16 kHz. The resampler is a stream that carries its filter across blocks:
+  resampling each block on its own puts an edge artefact at every boundary, 31
+  times a second. The price is up to two frames (64 ms) of delay.
 
 * **Card ordering is not stable across boots.** `AUDIO_INPUT_DEVICE` accepts a
   substring of the device name (e.g. "USB") rather than an index, so a
   re-enumerated card doesn't silently switch the system to the wrong input.
+
+PortAudio delivers blocks on its own thread. Only the block queue is shared with
+it, under a lock; the resampler belongs to the thread that iterates `frames()`
+and calls `drain()`.
 """
 
 from __future__ import annotations
 
 import logging
-import queue
 import threading
+from collections import deque
 from collections.abc import Iterator
 
 import numpy as np
@@ -28,9 +34,12 @@ from speechllm_core.settings import settings
 
 logger = logging.getLogger(__name__)
 
+# Blocks kept for a consumer that has fallen behind, about 2 s.
+QUEUE_BLOCKS = 64
+
 
 class AudioDeviceError(RuntimeError):
-    """No usable capture device."""
+    """No usable capture device, or the one in use stopped delivering audio."""
 
 
 def find_input_device(name_hint: str | int = "") -> int | None:
@@ -125,13 +134,9 @@ class AudioCapture:
         self._needs_resample = self._capture_rate != self._sample_rate
 
         if self._needs_resample:
-            ratio = self._capture_rate / self._sample_rate
-            if not float(ratio).is_integer():
-                logger.warning(
-                    "Capture rate %d is not an integer multiple of %d; resampling still "
-                    "works but costs more CPU.", self._capture_rate, self._sample_rate,
-                )
-            self._capture_block = int(round(self._block_size * ratio))
+            self._capture_block = round(
+                self._block_size * self._capture_rate / self._sample_rate
+            )
             logger.info(
                 "Capturing at %d Hz → resampling to %d Hz (%d → %d samples/frame)",
                 self._capture_rate, self._sample_rate, self._capture_block, self._block_size,
@@ -139,25 +144,28 @@ class AudioCapture:
         else:
             self._capture_block = self._block_size
 
-        # Bounded so a stalled consumer drops old audio instead of growing without
-        # limit — stale frames are worthless for a live conversation anyway.
-        self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=64)
+        # Bounded: a stalled consumer loses the oldest audio, because stale frames
+        # are worthless in a live conversation.
+        self._blocks: deque[np.ndarray] = deque(maxlen=QUEUE_BLOCKS)
+        self._ready = threading.Condition()
+        self._overwritten = 0  # since the last read or drain
+        self._lost_total = 0
         self._stream = None
         self._running = threading.Event()
-        self._overflows = 0
+        self._reset_resampler()
 
     # ── Lifecycle ────────────────────────────────────────────
 
     def _callback(self, indata, frames, time_info, status) -> None:
         if status:
             logger.debug("Audio status: %s", status)
-        chunk = indata[:, 0].copy() if indata.ndim > 1 else indata.copy()
-        try:
-            self._queue.put_nowait(chunk)
-        except queue.Full:
-            self._overflows += 1
-            if self._overflows % 50 == 1:
-                logger.warning("Audio queue full — dropping frames (%d so far)", self._overflows)
+        # PortAudio reuses indata once this returns.
+        block = indata[:, 0].copy()
+        with self._ready:
+            if len(self._blocks) == QUEUE_BLOCKS:
+                self._overwritten += 1
+            self._blocks.append(block)
+            self._ready.notify()
 
     def start(self) -> None:
         import sounddevice as sd
@@ -184,7 +192,7 @@ class AudioCapture:
             self._stream.stop()
             self._stream.close()
             self._stream = None
-        logger.info("Capture stopped (%d dropped frames)", self._overflows)
+        logger.info("Capture stopped (%d blocks lost)", self._lost_total)
 
     def __enter__(self) -> AudioCapture:
         self.start()
@@ -195,39 +203,59 @@ class AudioCapture:
 
     # ── Frames ───────────────────────────────────────────────
 
-    def _resample(self, chunk: np.ndarray) -> np.ndarray:
-        import soxr
+    def _reset_resampler(self) -> None:
+        self._pending = np.zeros(0, dtype=np.int16)
+        if self._needs_resample:
+            import soxr
 
-        out = soxr.resample(
-            chunk.astype(np.float32) / 32768.0, self._capture_rate, self._sample_rate
-        )
-        # soxr can return one sample either side of the target; pad or trim so
-        # Silero always receives exactly frame_size samples.
-        if out.shape[0] < self._block_size:
-            out = np.pad(out, (0, self._block_size - out.shape[0]))
-        elif out.shape[0] > self._block_size:
-            out = out[: self._block_size]
-        return np.clip(out * 32768.0, -32768, 32767).astype(np.int16)
+            self._resampler = soxr.ResampleStream(
+                self._capture_rate, self._sample_rate, 1, dtype="int16"
+            )
 
-    def frames(self, timeout: float = 1.0) -> Iterator[np.ndarray]:
-        """Yield int16 frames of exactly `block_size` samples at `sample_rate`."""
+    def _next_block(self, timeout: float) -> np.ndarray:
+        with self._ready:
+            if not self._ready.wait_for(lambda: self._blocks, timeout):
+                raise AudioDeviceError(
+                    f"The microphone has delivered no audio for {timeout:g} s. "
+                    "Check that it is still plugged in."
+                )
+            lost, self._overwritten = self._overwritten, 0
+            block = self._blocks.popleft()
+        if lost:
+            self._lost_total += lost
+            logger.warning("Fell behind the microphone: lost %d blocks", lost)
+        return block
+
+    def frames(self, timeout: float = 3.0) -> Iterator[np.ndarray]:
+        """Yield int16 frames of exactly `block_size` samples at `sample_rate`.
+
+        Raises AudioDeviceError if no audio arrives for `timeout` seconds. An
+        unplugged USB microphone reports no error; its callbacks just stop.
+        """
         while self._running.is_set():
-            try:
-                chunk = self._queue.get(timeout=timeout)
-            except queue.Empty:
+            if self._pending.size < self._block_size:
+                block = self._next_block(timeout)
+                if self._needs_resample:
+                    # Returns anything from nothing to two frames' worth.
+                    block = self._resampler.resample_chunk(block)
+                self._pending = np.concatenate([self._pending, block])
                 continue
-            yield self._resample(chunk) if self._needs_resample else chunk
+            frame = self._pending[: self._block_size]
+            # Before the yield: the consumer may call drain() before it resumes us.
+            self._pending = self._pending[self._block_size :]
+            yield frame
 
     def drain(self) -> int:
-        """Discard queued audio.
+        """Discard everything captured so far. Returns the number of blocks dropped.
 
         Called after playback: audio captured while the device was speaking is
-        exactly what must never reach the VAD.
+        exactly what must never reach the VAD. That includes the tail held in the
+        resampler. Blocks overwritten in the meantime were never wanted, so they
+        do not count as lost.
         """
-        dropped = 0
-        while True:
-            try:
-                self._queue.get_nowait()
-                dropped += 1
-            except queue.Empty:
-                return dropped
+        with self._ready:
+            dropped = len(self._blocks) + self._overwritten
+            self._blocks.clear()
+            self._overwritten = 0
+        self._reset_resampler()
+        return dropped
