@@ -56,7 +56,7 @@ CI runs these checks, `python tools/verify_bank.py` and `shellcheck --severity=e
 ```
 packages/speechllm-core/     Pure logic: detection, routing, phrase bank (zero dependencies)
 packages/speechllm-device/   Orange Pi application: capture, VAD, STT, pipeline, hardware
-tools/                       Laptop tools: demo, render_bank, verify_bank; bench_device for the Pi
+tools/                       Laptop tools: demo, evaluation, training, phrase bank; bench_device for the Pi
 deploy/orangepi/             Installer, diagnostics, systemd unit, wiring reference
 assets/bank/manifest.json    Index of what's on the DFPlayer SD card
 tests/                       All tests

@@ -1,20 +1,12 @@
 """
-Phoneme Extractor
+Phoneme extractor
 
-Maps raw speech-recognition text to canonical phoneme categories.
-Tailored for Indonesian children aged 18–36 months (early words stage).
+Maps recognizer text to one of the labels that the device can answer: single
+vowels, simple syllables, a few early words, babble, or NOISE.
 
-This is the semantic chokepoint of the whole system: everything downstream
-(intents, templates, phrase-bank tracks) is keyed on the labels produced here,
-so adding a label means updating routing/intents.py and routing/templates.py
+Everything downstream (intents, templates, phrase-bank tracks) is keyed on these
+labels, so adding one means updating routing/intents.py and routing/templates.py
 in lockstep. tools/verify_bank.py enforces that.
-
-At this stage, children typically produce:
-- Clear vowels: A, I, U, E, O
-- Bilabial consonants: M, B, P
-- Early CVCV words: Mama, Papa, Baba
-- Dental/alveolar: D, T, N
-- Some early words: mau, itu, ini
 """
 
 import logging
@@ -30,14 +22,8 @@ logger = logging.getLogger(__name__)
 def levenshtein_distance(a: str, b: str) -> int:
     """Edit distance between two short strings.
 
-    Hand-rolled rather than pulled from python-Levenshtein. That package's only
-    use here was this one two-argument call, and it drags in the rapidfuzz C
-    extension — a native wheel that has to build on aarch64 and has already
-    broken one Orange Pi install. Without it `speechllm-core` has no
-    third-party dependencies at all.
-
-    Inputs are capped at 5 characters against keys of at most 6, so the two-row
-    DP is free next to Whisper's 0.8–2.5 s.
+    Hand-rolled rather than pulled from python-Levenshtein, which drags in the
+    rapidfuzz C extension and has already broken one Orange Pi install.
     """
     if a == b:
         return 0
@@ -72,7 +58,6 @@ class PhonemeResult:
 
 # ── Exact Match Map ──────────────────────────────────────────
 # Maps recognizer text output → (canonical_phoneme, category)
-# Ordered by frequency in Indonesian child speech (18-36mo)
 PHONEME_MAP: dict[str, tuple[str, str]] = {
     # ── Pure Vowels ──
     "a":     ("A", "vowel"),
