@@ -7,8 +7,9 @@
 #     sudo ./deploy/orangepi/install.sh
 #
 # Installs to /opt/speechllm, creates a service user, and enables the systemd
-# unit. Idempotent: the virtualenv is rebuilt from scratch every run, so a
-# half-finished earlier install cannot poison this one.
+# unit. Safe to run again: the virtualenv is rebuilt from scratch, so a
+# half-finished earlier install cannot poison this one, while the models,
+# /etc/speechllm/device.env and /etc/asound.conf are kept.
 #
 # What it deliberately does NOT do:
 #   * enable the UART5 overlay — that needs orangepi-config and a reboot
@@ -60,9 +61,7 @@ fi
 log "Installing system packages"
 apt-get update -qq
 apt-get install -y --no-install-recommends \
-    python3-venv python3-dev build-essential \
-    libportaudio2 portaudio19-dev libsndfile1 \
-    alsa-utils ffmpeg python3-libgpiod
+    python3-venv rsync libportaudio2 alsa-utils python3-libgpiod
 
 # ── Service user ─────────────────────────────────────────────
 log "Creating the $SERVICE_USER user"
@@ -70,10 +69,8 @@ if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
     useradd --system --create-home --home-dir /var/lib/speechllm \
             --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
-# Some Orange Pi BSP images ship a `gpio` group and some do not. Create it if
-# missing rather than tolerating its absence: without group access to the GPIO
-# character device the BUSY pin falls back to a mock, and mic gating degrades
-# from a hardware signal to a guess.
+# Some Orange Pi images ship a `gpio` group and some do not. The udev rules and the
+# optional BUSY pin need it.
 getent group gpio >/dev/null || groupadd --system gpio
 for group in audio dialout gpio; do
     usermod -aG "$group" "$SERVICE_USER"
@@ -81,13 +78,30 @@ done
 
 # ── Files ────────────────────────────────────────────────────
 log "Installing to $PREFIX"
-mkdir -p "$PREFIX" "$CONFIG_DIR" "$LOG_DIR" "$PREFIX/models/hf"
-# --delete keeps a re-run from leaving files behind from an older layout.
-rsync -a --delete \
-    --exclude '.git' --exclude '.venv' --exclude '__pycache__' \
-    --exclude '.ruff_cache' --exclude '.pytest_cache' --exclude '*.egg-info' \
-    --exclude 'logs' --exclude 'samples' \
-    "$REPO_DIR/" "$PREFIX/"
+# Replacing the code under a running service leaves it half old and half new.
+WAS_RUNNING=0
+if systemctl is-active --quiet speechllm.service; then
+    WAS_RUNNING=1
+    systemctl stop speechllm.service
+fi
+mkdir -p "$PREFIX/models/hf" "$CONFIG_DIR"
+# Holds transcripts, so not readable by other users.
+install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$LOG_DIR"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$LOG_DIR"
+if [[ "$REPO_DIR" != "$PREFIX" ]]; then
+    # --delete keeps a re-run from leaving files behind from an older layout.
+    # Excluded paths are not deleted: a checkout has no models/hf, and without the
+    # exclusion every re-run would throw away the downloaded weights.
+    rsync -a --delete \
+        --exclude '.git' --exclude '.venv' --exclude '__pycache__' \
+        --exclude '.ruff_cache' --exclude '.pytest_cache' --exclude '*.egg-info' \
+        --exclude '.env' --exclude 'logs' --exclude 'samples' --exclude '/models' \
+        "$REPO_DIR/" "$PREFIX/"
+    # Models copied across from a laptop, for a device with no network of its own.
+    if [[ -d "$REPO_DIR/models" ]]; then
+        rsync -a "$REPO_DIR/models/" "$PREFIX/models/"
+    fi
+fi
 
 # ── Python environment ───────────────────────────────────────
 # --clear is load-bearing. Without it, `python3 -m venv` reuses an existing
@@ -115,12 +129,9 @@ else
     warn "python3-libgpiod not importable; the BUSY pin will use the sysfs backend."
 fi
 
-if [[ -f "$REPO_DIR/deploy/orangepi/requirements-device.txt" ]]; then
-    log "Installing pinned aarch64 dependencies"
-    "$PREFIX/.venv/bin/pip" install -r "$REPO_DIR/deploy/orangepi/requirements-device.txt"
-else
-    warn "No requirements-device.txt — resolving unpinned (Milestone 0 should pin these)."
-fi
+log "Installing pinned dependencies"
+"$PREFIX/.venv/bin/pip" install --only-binary :all: \
+    -r "$REPO_DIR/deploy/orangepi/requirements-device.txt"
 # --no-build-isolation is deliberate. Without it pip builds each editable
 # install in a throwaway environment and re-downloads setuptools from PyPI,
 # so installing our own pure-Python packages needs working DNS — and fails
@@ -130,15 +141,6 @@ log "Installing the SpeechLLM packages"
 "$PREFIX/.venv/bin/pip" install --quiet --no-build-isolation -e "$PREFIX/packages/speechllm-core"
 "$PREFIX/.venv/bin/pip" install --quiet --no-build-isolation -e "$PREFIX/packages/speechllm-device"
 
-# ── Models ───────────────────────────────────────────────────
-# HF_HOME must match device.env, or the model is cached somewhere the service
-# cannot reach: this runs as root, the service runs as speechllm with
-# HF_HUB_OFFLINE=1 and ProtectHome=true. Getting this wrong fails at Milestone 5
-# with an offline cache miss, long after the install looked successful.
-log "Staging models"
-HF_HOME="$PREFIX/models/hf" "$PREFIX/.venv/bin/python" "$PREFIX/setup_models.py" || \
-    warn "Model staging failed. With no network, copy models/ across from your laptop."
-
 # ── Configuration ────────────────────────────────────────────
 log "Installing configuration"
 if [[ ! -f "$CONFIG_DIR/device.env" ]]; then
@@ -146,25 +148,44 @@ if [[ ! -f "$CONFIG_DIR/device.env" ]]; then
     echo "  wrote $CONFIG_DIR/device.env"
 else
     echo "  keeping existing $CONFIG_DIR/device.env"
-    echo "  (compare against deploy/orangepi/device.env for new settings)"
+    NEW_SETTINGS="$(comm -23 \
+        <(grep -oE '^[A-Z_]+=' "$REPO_DIR/deploy/orangepi/device.env" | sort) \
+        <(grep -oE '^[A-Z_]+=' "$CONFIG_DIR/device.env" | sort))"
+    if [[ -n "$NEW_SETTINGS" ]]; then
+        echo "  settings it does not have yet, described in deploy/orangepi/device.env:"
+        sed 's/^/    /; s/=$//' <<<"$NEW_SETTINGS"
+    fi
 fi
 
-if [[ -f "$REPO_DIR/deploy/orangepi/asound.conf" ]]; then
+if [[ ! -e /etc/asound.conf ]]; then
     install -m 0644 "$REPO_DIR/deploy/orangepi/asound.conf" /etc/asound.conf
+    echo "  wrote /etc/asound.conf; set the card name in it to your microphone's"
+else
+    echo "  keeping existing /etc/asound.conf"
 fi
 
-# GPIO access for the DFPlayer BUSY line. Without this the service runs but
-# falls back to timing playback from manifest durations, and the microphone
-# can reopen while the speaker is still talking.
-if [[ -f "$REPO_DIR/deploy/orangepi/99-speechllm-gpio.rules" ]]; then
-    install -m 0644 "$REPO_DIR/deploy/orangepi/99-speechllm-gpio.rules" \
-        /etc/udev/rules.d/99-speechllm-gpio.rules
-    udevadm control --reload-rules && udevadm trigger --subsystem-match=gpio || \
-        warn "udev reload failed; a reboot will apply the GPIO rules."
-    echo "  installed GPIO udev rules"
+install -m 0644 "$REPO_DIR/deploy/orangepi/99-speechllm-gpio.rules" \
+    /etc/udev/rules.d/99-speechllm-gpio.rules
+# The rules match "add"; trigger sends "change" unless told otherwise.
+if ! { udevadm control --reload-rules && \
+       udevadm trigger --action=add --subsystem-match=gpio; }; then
+    warn "udev reload failed; a reboot will apply the GPIO rules."
 fi
 
-chown -R "$SERVICE_USER:$SERVICE_USER" "$PREFIX" "$LOG_DIR"
+# ── Models ───────────────────────────────────────────────────
+# After the configuration, because device.env says which models to fetch and where.
+log "Staging models"
+MODELS_READY=1
+if ! "$PREFIX/.venv/bin/python" "$PREFIX/setup_models.py"; then
+    MODELS_READY=0
+    warn "Model staging failed; the reason is above. The service will not start without them."
+fi
+
+# The service only needs to read its code and models, so root owns them: a fault in
+# the process that listens to a microphone cannot then rewrite what runs at boot.
+"$PREFIX/.venv/bin/python" -m compileall -q "$PREFIX/packages"
+chown -R root:root "$PREFIX"
+chmod -R u=rwX,go=rX "$PREFIX"
 
 # ── Service ──────────────────────────────────────────────────
 log "Installing the systemd unit"
@@ -178,6 +199,13 @@ log "Verifying the phrase bank"
 if ! sudo -u "$SERVICE_USER" "$PREFIX/.venv/bin/python" "$PREFIX/tools/verify_bank.py"; then
     warn "Phrase bank check failed — render it on your laptop and re-sync assets/bank/."
 fi
+
+if [[ $WAS_RUNNING -eq 1 ]]; then
+    log "Restarting the service"
+    systemctl start speechllm.service
+fi
+
+[[ $MODELS_READY -eq 1 ]] || die "Installed, but without models. Fix the cause and re-run."
 
 cat <<EOF
 

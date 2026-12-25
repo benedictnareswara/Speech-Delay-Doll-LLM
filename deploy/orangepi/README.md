@@ -80,7 +80,7 @@ The SD card with the audio files goes into the DFPlayer Mini's own slot.
 
 ### BUSY line (not wired)
 
-The DFPlayer's BUSY pin (16) is **not** connected in this build. With `DFPLAYER_BUSY_WIRED=0` (the default) the software never opens a GPIO for it; after sending a play command it keeps the microphone gated for that track's duration, read from `assets/bank/manifest.json`, plus `SPEAK_COOLDOWN_MS`.
+The DFPlayer's BUSY pin (16) is **not** connected in this build. With `DFPLAYER_BUSY_WIRED=0` (the default) the software never opens a GPIO for it; after sending a play command it keeps the microphone gated for that track's duration, read from `assets/bank/manifest.json`, plus 0.3 s for the module to start and `SPEAK_COOLDOWN_MS`.
 
 *Optional upgrade:* a jumper from DFPlayer BUSY (16) to header pin 11 (`PI0`, sysfs 256) lets the software gate on the real playback state instead. Set `DFPLAYER_BUSY_WIRED=1` in `device.env` if you add it.
 
@@ -100,7 +100,7 @@ USB-TTL RX  ───────────────  DFPlayer TX  (3)
 - It is rated 3W into 8Ω; with the 4Ω speaker used here, keep `DFPLAYER_VOLUME` moderate (default 22/30). If you hear distortion or the module resets mid-sentence, lower the volume first.
 - The DFPlayer draws its 5V from header pin 2, which shares the powerbank's input rail. Use a powerbank rated for 3A so playback current spikes do not brown out the Pi.
 
-### ⚠️ Logic levels
+### Logic levels
 
 Orange Pi GPIO is 3.3V and **not 5V tolerant**. The DFPlayer's TX idles at 3.3V so it connects directly. The 1kΩ on RX is the standard series resistor that suppresses audible switching noise.
 
@@ -174,7 +174,7 @@ dot_clean /Volumes/BANK && find /Volumes/BANK -name '._*' -delete
 python tools/verify_bank.py --card /Volumes/BANK
 ```
 
-**That cleanup step is not optional on macOS.** Finder writes AppleDouble `._` files which the DFPlayer counts as tracks, shifting every index.
+The cleanup removes the `._` files Finder writes next to every track. Tracks are addressed by filename, so these do not shift anything, but `verify_bank.py --card` expects a clean card.
 
 ## Install
 
@@ -188,26 +188,49 @@ Then check everything at once:
 sudo ./deploy/orangepi/doctor.sh
 ```
 
-`doctor.sh` is read-only. It inspects the serial port and overlay, every import in the virtualenv, the GPIO backend, the microphone, both models, the phrase bank and the service — and prints the fixing command for whatever fails. Run it first whenever something stops working.
+`doctor.sh` is read-only. It inspects the serial port and overlay, every import in the virtualenv, the GPIO backend, the microphone, the phrase bank and the service, loads both models as the service user, and prints the fixing command for whatever fails. Run it first whenever something stops working.
 
-Then work through the milestones:
+Then work through the bring-up tests in [SETUP.md, Phase 8](SETUP.md#phase-8--bring-up-tests-in-order).
+
+## The service
+
+`speechllm.service` runs as the unprivileged `speechllm` user. It cannot reach a network, and the only place it can write is `/var/log/speechllm`. Its code and models under `/opt/speechllm` belong to root.
+
+| Exit status | Meaning | What systemd does |
+|---|---|---|
+| 0 | Asked to stop | Nothing |
+| 1 | Microphone or serial port missing or unplugged, or speech recognition failed three times in a row | Restarts it every 10 s, so plugging the device back in is enough |
+| 2 | Models missing, or the phrase bank does not match the code | Leaves it stopped: `journalctl -u speechllm -n 50` says what to fix |
+
+Settings are in `/etc/speechllm/device.env`, each explained there. Restart the service after a change.
+
+## What the device records
+
+**Audio is never stored.** It is held in memory while an utterance is transcribed, then dropped. Nothing is sent anywhere.
+
+**The interaction log** is on by default, for reviewing sessions. It is `/var/log/speechllm/interactions.jsonl`, one JSON object per utterance, and it does hold what was said near the microphone, by the child or anyone else, as text:
+
+| Field | Content |
+|---|---|
+| `ts` | Date and time, UTC |
+| `transcript` | What Whisper made of the sound |
+| `phoneme` | The sound it was matched to, or `NOISE` |
+| `source` | `template` if recognised, `fallback` if not |
+| `intent`, `technique` | How the reply was chosen |
+| `response`, `bank` | The reply, and its place in the phrase bank |
+| `spoken` | `false` if the reply was withheld or could not be played |
+| `utterance_ms`, `end_reason`, `vad_peak` | Length of the sound, why it was taken to have ended, and how speech-like it was (0–1) |
+| `stt_ms`, `reply_ms` | Time spent transcribing, and from the end of the utterance to the start of the reply |
+
+Only the `speechllm` user and root can read it. At 1 MB (`INTERACTION_LOG_MAX_KB`) it is renamed to `interactions.jsonl.1`, replacing the previous one, so older records disappear by themselves.
+
+To turn it off, set `INTERACTION_LOG_ENABLED=0` in `/etc/speechllm/device.env` and restart the service. That does not remove what is already there. To delete it:
 
 ```bash
-# M0 — benchmark first; Whisper is the whole latency budget
-python tools/bench_device.py
-
-# M3 — DFPlayer smoke test (add --port /dev/ttyUSB0 to try another port)
-python -m speechllm_device.hardware.dfplayer --folder 1 --track 1
-
-# M4 — microphone
-python -m speechllm_device --list-devices    # set AUDIO_INPUT_DEVICE in device.env
-
-# M5 — full run, network unplugged
-python -m speechllm_device --verbose
-
-# M6 — service
-sudo systemctl start speechllm && journalctl -u speechllm -f
+sudo sh -c 'rm -f /var/log/speechllm/interactions.jsonl*'
 ```
+
+**The system journal** also records, for each utterance, its time and length, the sound it was matched to and the reply that was played, but not the transcript. How long that is kept is up to journald. Running the app by hand with `--verbose` prints transcripts to the terminal.
 
 ## Troubleshooting
 
@@ -218,10 +241,10 @@ sudo systemctl start speechllm && journalctl -u speechllm -f
 | Permission denied on the port (errno 13) | User not in `dialout`; log out and back in after `usermod` |
 | `bad interpreter: /bin/bash^M` | CRLF line endings from a Windows checkout; `.gitattributes` pins these to LF |
 | `cannot import name 'Editops'` / `'yaml' has no attribute 'dump'` | A damaged package survived in the venv; re-run `install.sh`, which rebuilds it with `venv --clear` |
-| DFPlayer plays the wrong phrase | Stray metadata files on the card, or code 0x03 used instead of 0x0F |
+| DFPlayer plays the wrong phrase | The card was written from a different render. Copy it again and run `verify_bank.py --card` |
 | "track not found" (error 0x06) | File missing, or the module was queried before the card mounted (~2 s) |
 | Module resets mid-phrase | Power brownout — lower `DFPLAYER_VOLUME`, use a 3A-rated powerbank, optionally add a 470µF capacitor across DFPlayer VCC/GND |
 | Device replies to itself in a loop | Raise `SPEAK_COOLDOWN_MS` (e.g. 500). If you added the BUSY jumper, check `DFPLAYER_BUSY_WIRED=1` and `DFPLAYER_BUSY_GPIO=256` |
 | No audio at all | Speaker not on SPK_1 (6) / SPK_2 (8), a speaker terminal tied to GND, or volume 0 |
-| Whisper hangs at startup | Weights staged under a different `HF_HOME` than the service reads, with `HF_HUB_OFFLINE=1` |
+| Service stopped, exit status 2 | Models missing or bank mismatch; the journal says which. Models: `sudo /opt/speechllm/.venv/bin/python /opt/speechllm/setup_models.py` with a network connection |
 | Refuses to start: bank mismatch | `templates.py` changed since the card was burned — re-render and re-copy |

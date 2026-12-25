@@ -1,135 +1,92 @@
 """
-Model Setup Script — SpeechLLM
+Fetch the two models the device needs.
 
-Sets up the required models for the SpeechLLM system.
-Uses only Python stdlib — no wget, curl, or other dependencies needed.
+    python setup_models.py
 
-Models:
-  1. Silero VAD ONNX (~2MB)   → downloaded here into models/
-  2. Whisper (~75MB for tiny) → fetched by faster-whisper into $HF_HOME
+  1. Silero VAD (2 MB), from GitHub, to VAD_MODEL_PATH (default: models/)
+  2. Whisper weights (about 75 MB for tiny), from Hugging Face, to HF_HOME
 
-On an offline device, run this once while it still has network, or copy the
-models/ directory and the HuggingFace cache across from a laptop.
+Needs a network connection and both packages installed. Which model to fetch and
+where to put it come from the same settings the device app reads, including
+/etc/speechllm/device.env when it exists, so what is staged is what gets loaded.
 
-⚠️ Set HF_HOME to the same path the service uses (device.env pins
-/opt/speechllm/models/hf). Staged anywhere else, the service — which runs as a
-different user with HF_HUB_OFFLINE=1 and ProtectHome=true — cannot read it, and
-the failure only surfaces at the first transcription.
-
-Usage:
-    HF_HOME=/opt/speechllm/models/hf python setup_models.py
+Safe to run again: a model that is already present and intact is kept. Exits
+non-zero if either model is not ready afterwards.
 """
 
+import hashlib
 import os
 import sys
 import urllib.request
 from pathlib import Path
 
-MODELS_DIR = Path(__file__).parent / "models"
+from speechllm_core.settings import settings
 
-# Match the runtime. Staging "tiny" while the device is configured for "base"
-# means the first transcription tries to download in offline mode and fails.
-MODEL_SIZE = os.getenv("STT_MODEL_SIZE", "tiny")
-COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "int8")
-
-# Pinned to a tag, NOT master. The upstream file changed model generation in
-# place — v4 exposed separate LSTM `h`/`c` inputs, v5 replaced them with one
-# combined `state` tensor — so tracking master silently changes the ONNX
-# interface under the device. input/vad.py handles both generations, but two
-# units staged weeks apart should still get the same weights.
-SILERO_REF = "v5.1"
+# Pinned to a tag, not master: the upstream file has changed its ONNX inputs in
+# place before (see input/vad.py). Changing the tag means changing the checksum.
 SILERO_URL = (
-    f"https://github.com/snakers4/silero-vad/raw/{SILERO_REF}/"
-    "src/silero_vad/data/silero_vad.onnx"
+    "https://github.com/snakers4/silero-vad/raw/v5.1/src/silero_vad/data/silero_vad.onnx"
 )
-SILERO_FILE = "silero_vad.onnx"
+SILERO_SHA256 = "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
 
 
-def print_step(msg: str):
-    print(f"\n{'─' * 55}")
-    print(f"  {msg}")
-    print(f"{'─' * 55}")
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
-def download_with_progress(url: str, dest: Path, label: str):
-    print(f"  Downloading {label}...")
-    print(f"  URL: {url}")
+def fetch_silero(dest: Path) -> None:
+    """Put the pinned Silero model at `dest`, replacing a damaged or different one."""
+    if dest.exists():
+        if _sha256(dest.read_bytes()) == SILERO_SHA256:
+            print(f"Silero VAD: already at {dest}")
+            return
+        print(f"Silero VAD: {dest} is not the pinned version, replacing it")
 
-    def reporthook(block_num, block_size, total_size):
-        downloaded = block_num * block_size
-        if total_size > 0:
-            pct = min(downloaded / total_size * 100, 100)
-            bar = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
-            mb = downloaded / 1_000_000
-            total_mb = total_size / 1_000_000
-            print(f"\r  [{bar}] {pct:.0f}%  {mb:.1f}/{total_mb:.1f} MB", end="", flush=True)
-        else:
-            mb = downloaded / 1_000_000
-            print(f"\r  Downloaded {mb:.1f} MB...", end="", flush=True)
+    print(f"Silero VAD: downloading {SILERO_URL}")
+    with urllib.request.urlopen(SILERO_URL, timeout=60) as response:
+        data = response.read()
+    if _sha256(data) != SILERO_SHA256:
+        raise RuntimeError(f"checksum mismatch in the {len(data)} bytes received; not saved")
 
-    try:
-        urllib.request.urlretrieve(url, dest, reporthook)
-        print()
-        print(f"  ✅ Saved: {dest.name} ({dest.stat().st_size / 1_000_000:.1f} MB)")
-    except Exception as e:
-        print(f"\n  ❌ Download failed: {e}")
-        sys.exit(1)
+    # Written beside the target and renamed, so an interruption cannot leave half
+    # a model under the real name.
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".part")
+    partial.write_bytes(data)
+    os.replace(partial, dest)
+    print(f"Silero VAD: saved to {dest}")
 
 
-def main():
-    print("\n" + "═" * 55)
-    print("  SpeechLLM — Model Setup")
-    print("═" * 55)
+def fetch_whisper() -> None:
+    """Download the Whisper weights if needed, and load them to prove they work."""
+    from faster_whisper import WhisperModel
 
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"  Models directory: {MODELS_DIR}")
+    size = settings.stt_model_size
+    print(f"Whisper: loading '{size}', downloading it first if it is not cached")
+    WhisperModel(size, device="cpu", compute_type=settings.stt_compute_type)
+    print(f"Whisper: '{size}' ready in {os.getenv('HF_HOME', '~/.cache/huggingface')}")
 
-    # ── Step 1: Silero VAD ONNX ──────────────────────────────
-    print_step("Step 1/2 — Silero VAD ONNX Model (~2MB)")
-    silero_dest = MODELS_DIR / SILERO_FILE
 
-    if silero_dest.exists():
-        print(f"  ✅ Already exists, skipping: {SILERO_FILE}")
-    else:
-        download_with_progress(SILERO_URL, silero_dest, "Silero VAD")
+def main() -> int:
+    # device.env turns this on for the service. This script is the one that downloads.
+    os.environ.pop("HF_HUB_OFFLINE", None)
 
-    # ── Step 2: Whisper weights ──────────────────────────────
-    hf_home = os.getenv("HF_HOME")
-    print_step(f"Step 2/2 — Whisper '{MODEL_SIZE}' ({COMPUTE_TYPE})")
-    if hf_home:
-        print(f"  Cache: {hf_home}")
-    else:
-        print("  ⚠️ HF_HOME is not set — caching to ~/.cache/huggingface/.")
-        print("     On the device this must match device.env, or the service")
-        print("     will not find these weights. Re-run as:")
-        print("       HF_HOME=/opt/speechllm/models/hf python setup_models.py")
+    failed = []
+    for name, fetch in [
+        ("Silero VAD", lambda: fetch_silero(settings.vad_model_path)),
+        ("Whisper", fetch_whisper),
+    ]:
+        try:
+            fetch()
+        except Exception as e:  # noqa: BLE001 - reported below, and the other is still worth having
+            print(f"{name}: FAILED: {e}", file=sys.stderr)
+            failed.append(name)
 
-    ok = True
-    try:
-        from faster_whisper import WhisperModel
-        print(f"  Loading '{MODEL_SIZE}' (downloading if not cached)...")
-        _ = WhisperModel(MODEL_SIZE, device="cpu", compute_type=COMPUTE_TYPE)
-        print(f"  ✅ Whisper '{MODEL_SIZE}' ready")
-    except Exception as e:
-        ok = False
-        print(f"  ❌ Whisper model setup failed: {e}")
-        print("     The device runs offline (HF_HUB_OFFLINE=1), so this will")
-        print("     NOT resolve itself on first use. Fix it before Milestone 5.")
-
-    # ── Done ─────────────────────────────────────────────────
-    print("\n" + "═" * 55)
-    print("  ✅ Setup complete!")
-    print("═" * 55)
-    print()
-    print("  Models:")
-    for f in sorted(MODELS_DIR.iterdir()):
-        if f.is_file():
-            print(f"    📄 {f.name}  ({f.stat().st_size / 1_000_000:.1f} MB)")
-    print(f"    📁 Whisper '{MODEL_SIZE}' → {hf_home or '~/.cache/huggingface/'}")
-    print()
-    print("  Next:  python -m speechllm_device --dry-run -v")
-    print()
-    return 0 if ok else 1
+    if failed:
+        print(f"\nNot ready: {', '.join(failed)}. The device app will not start.", file=sys.stderr)
+        return 1
+    print("\nBoth models are ready. Try: python -m speechllm_device --dry-run")
+    return 0
 
 
 if __name__ == "__main__":
