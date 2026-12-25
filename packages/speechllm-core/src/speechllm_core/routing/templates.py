@@ -1,25 +1,28 @@
 """
 Response Templates — the phrase bank source of truth
 
-Pre-written, therapist-approved responses for each phoneme category. On the
-device these are the ONLY responses that can be spoken: tools/render_bank.py
-synthesizes each one to an MP3 on the DFPlayer SD card, and core/bank/numbering.py
-derives track numbers from this table.
+Pre-written responses for each phoneme category. On the device these are the
+ONLY responses that can be spoken: tools/render_bank.py synthesizes each one to
+an MP3 on the DFPlayer SD card, and bank/numbering.py derives track numbers from
+this table.
 
-Editing this file therefore means re-rendering the bank and re-burning the card —
-the device refuses to start if the two disagree.
+Editing this file therefore means re-rendering the bank and re-burning the card.
+The device refuses to start if the manifest disagrees with this table, but it
+cannot read the card itself: check that with tools/verify_bank.py --card.
 
-All responses follow Terapi Wicara principles:
-- Expansion: Take child's sound, expand to real word, praise
-- Modeling: Provide correct word example with enthusiastic tone
-- Max 10 words per response
-- Warm, encouraging, promotes repetition
+The phrases aim to follow these speech-therapy (terapi wicara) techniques. This
+repository holds no record of a review by a speech therapist.
+- Expansion: take the child's sound, expand it to a real word, praise
+- Modeling: give a correct example word in an enthusiastic tone
+- At most 10 words per response
+- Warm, encouraging, inviting repetition
 """
 
 import random
 
 # ── Template Pools ───────────────────────────────────────────
-# Each phoneme has 5+ response variants for natural variety.
+# Five variants per phoneme, so that a repeated sound does not always get the same
+# answer.
 
 TEMPLATES: dict[str, list[str]] = {
 
@@ -182,10 +185,16 @@ TEMPLATES: dict[str, list[str]] = {
 }
 
 
-def pick_template_variant(phoneme: str) -> tuple[str, int, str]:
+def pick_template_variant(
+    phoneme: str,
+    *,
+    avoid: int | None = None,
+    rng: random.Random | None = None,
+) -> tuple[str, int, str]:
     """Pick a random template and report exactly which one was chosen.
 
-    Returns `(resolved_phoneme, variant_index, text)`.
+    Returns `(resolved_phoneme, variant_index, text)`. The variant `avoid` is
+    not chosen, unless it is the only one.
 
     `resolved_phoneme` is not always the phoneme passed in: an unknown label
     falls back to the NOISE pool, and the caller needs to know that to look up
@@ -194,10 +203,6 @@ def pick_template_variant(phoneme: str) -> tuple[str, int, str]:
     """
     resolved = phoneme if phoneme in TEMPLATES else "NOISE"
     pool = TEMPLATES[resolved]
-    index = random.randrange(len(pool))
+    choices = [i for i in range(len(pool)) if i != avoid] or [0]
+    index = (rng or random).choice(choices)
     return resolved, index, pool[index]
-
-
-def get_noise_fallback_variant() -> tuple[str, int, str]:
-    """Gentle fallback for unrecognized sounds, with its variant index."""
-    return pick_template_variant("NOISE")

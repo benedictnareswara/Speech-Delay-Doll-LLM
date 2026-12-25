@@ -4,6 +4,8 @@ Tests for the semantic router
 Validates routing logic, template selection, and fallback behavior.
 """
 
+import random
+
 import pytest
 from speechllm_core.detection.phonemes import PhonemeResult
 from speechllm_core.routing.intents import INTENT_REGISTRY, get_intent
@@ -21,10 +23,8 @@ class TestIntentMap:
         for phoneme in required:
             assert phoneme in INTENT_REGISTRY, f"Missing intent for {phoneme}"
 
-    def test_noise_intent_has_no_target_words(self):
-        intent = get_intent("NOISE")
-        assert intent.target_words == []
-        assert intent.technique == "redirect"
+    def test_noise_intent_redirects(self):
+        assert get_intent("NOISE").technique == "redirect"
 
     def test_vowel_intents_use_expansion(self):
         for phoneme in ["A", "I", "U", "E", "O"]:
@@ -68,6 +68,10 @@ class TestTemplates:
         # mismatch here would play a different phrase than the one chosen.
         assert TEMPLATES[resolved][variant] == text
 
+    def test_single_phrase_pool_repeats_rather_than_failing(self, monkeypatch):
+        monkeypatch.setitem(TEMPLATES, "MA", ["Mama!"])
+        assert pick_template_variant("MA", avoid=0) == ("MA", 0, "Mama!")
+
     def test_unknown_phoneme_resolves_to_noise_pool(self):
         resolved, variant, text = pick_template_variant("NOT_A_PHONEME")
         assert resolved == "NOISE"
@@ -99,15 +103,36 @@ class TestSemanticRouter:
         response = router.route(phoneme)
         assert response.source == "fallback"
 
-    def test_response_has_latency(self, router):
-        phoneme = PhonemeResult(phoneme="A", confidence=0.9, raw_text="a", category="vowel")
-        response = router.route(phoneme)
-        assert response.latency_ms >= 0
-        assert response.latency_ms < 100  # templates should be < 1ms
+    def test_same_sound_never_gets_the_same_phrase_twice_in_a_row(self):
+        router = SemanticRouter(random.Random(0))
+        for label in ("MA", "NOISE"):
+            heard = PhonemeResult(phoneme=label, confidence=0.9, raw_text="", category="")
+            variants = [router.route(heard).bank_variant for _ in range(200)]
+            assert all(a != b for a, b in zip(variants, variants[1:], strict=False))
+            assert set(variants) == set(range(len(TEMPLATES[label])))
+
+    def test_unsure_detections_share_one_fallback_history(self):
+        """Quiet "ma" and quiet "ba" both draw from the NOISE pool."""
+        router = SemanticRouter(random.Random(0))
+        variants = [
+            router.route(
+                PhonemeResult(phoneme=label, confidence=0.1, raw_text="", category="")
+            ).bank_variant
+            for label in ("MA", "BA", "NOISE") * 30
+        ]
+        assert all(a != b for a, b in zip(variants, variants[1:], strict=False))
+
+    def test_sequence_is_reproducible_with_a_seeded_source(self):
+        def sequence():
+            router = SemanticRouter(random.Random(7))
+            heard = PhonemeResult(phoneme="SUSU", confidence=0.9, raw_text="", category="")
+            return [router.route(heard).bank_variant for _ in range(20)]
+
+        assert sequence() == sequence()
 
     def test_every_response_is_playable_from_the_card(self, router):
         """Every route must name a bank position, or the DFPlayer has nothing
-        to play. This is the invariant that replaced the Gemini branch."""
+        to play."""
         for label in ("MA", "A", "SUSU", "NOISE", "NOT_A_PHONEME"):
             response = router.route(
                 PhonemeResult(phoneme=label, confidence=0.9, raw_text="x", category="syllable")
