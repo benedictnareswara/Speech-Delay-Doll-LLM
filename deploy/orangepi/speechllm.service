@@ -1,14 +1,13 @@
 [Unit]
 Description=SpeechLLM — Indonesian speech therapy assistant
-Documentation=file:/opt/speechllm/CLAUDE.md
+Documentation=file:///opt/speechllm/deploy/orangepi/README.md
 After=sound.target
 # No network dependency on purpose: this unit is designed to work with WiFi off.
 
-# If it crash-loops 5 times in 5 minutes, stop and leave the logs intact rather
-# than hammering the SD card with restarts. These belong in [Unit]; systemd has
-# ignored them in [Service] since v229.
-StartLimitBurst=5
-StartLimitIntervalSec=300
+# Never give up on a missing microphone or serial adapter: the device has no other
+# way to notice that it has been plugged back in. Faults that a restart cannot cure
+# exit with status 2 and are excluded below.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -27,21 +26,36 @@ EnvironmentFile=/etc/speechllm/device.env
 WorkingDirectory=/opt/speechllm
 ExecStart=/opt/speechllm/.venv/bin/python -m speechllm_device
 
-# Models take several seconds to load on an A53; don't let systemd give up early.
-TimeoutStartSec=120
 Restart=always
-RestartSec=5
+RestartSec=10
+# Models missing, or a phrase bank that does not match the card: someone has to act.
+RestartPreventExitStatus=2
+# SIGTERM is acted on between Whisper calls, which take seconds on this board.
+TimeoutStopSec=20
 
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=speechllm
 
 # ── Hardening ────────────────────────────────────────────────
+# Everything runs offline, so there is no reason for this process to reach a
+# network at all.
+PrivateNetwork=true
 NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/log/speechllm
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+# ProtectKernelTunables is left off: it makes /sys read-only, and the fallback
+# GPIO backend writes to /sys/class/gpio.
+RestrictSUIDSGID=true
+UMask=0077
+# Creates /var/log/speechllm if needed and makes it the only writable path.
+LogsDirectory=speechllm
+LogsDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

@@ -13,7 +13,8 @@ hear the wrong phrase for their sound.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+import os
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from speechllm_core.bank.numbering import BankEntry, iter_bank_entries
@@ -33,6 +34,8 @@ class Track:
     duration_ms: int
     sha256: str
     voice: str
+    # Hash of the MP3 itself. Empty in manifests written before it was recorded.
+    audio_sha256: str = ""
 
     @property
     def filename(self) -> str:
@@ -52,12 +55,22 @@ class BankManifest:
     rendered_at: str
     tracks: list[Track]
     ui_tracks: dict[str, int]
+    # Length of each UI sound, keyed like ui_tracks. Empty for manifests written
+    # before the field existed, and a key is absent when the length is unknown.
+    ui_durations_ms: dict[str, int] = field(default_factory=dict)
 
     # ── Loading ──────────────────────────────────────────────
 
     @classmethod
     def load(cls, path: Path) -> BankManifest:
-        raw = json.loads(Path(path).read_text())
+        """Read a manifest. Raises BankMismatchError if it is damaged or outdated."""
+        try:
+            return cls._parse(json.loads(Path(path).read_text(encoding="utf-8")))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise BankMismatchError(f"{path} is damaged ({e!r}). Restore it from git.") from e
+
+    @classmethod
+    def _parse(cls, raw: dict) -> BankManifest:
         if raw.get("version") != MANIFEST_VERSION:
             raise BankMismatchError(
                 f"Manifest version {raw.get('version')} != expected {MANIFEST_VERSION}. "
@@ -69,6 +82,7 @@ class BankManifest:
             rendered_at=raw.get("rendered_at", ""),
             tracks=[Track(**t) for t in raw["tracks"]],
             ui_tracks=raw.get("ui_tracks", {}),
+            ui_durations_ms=raw.get("ui_durations_ms", {}),
         )
 
     def dump(self, path: Path) -> None:
@@ -79,9 +93,14 @@ class BankManifest:
             "voice": self.voice,
             "rendered_at": self.rendered_at,
             "ui_tracks": self.ui_tracks,
+            "ui_durations_ms": self.ui_durations_ms,
             "tracks": [asdict(t) for t in self.tracks],
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        # Written whole and then renamed, so an interrupted write cannot leave a
+        # truncated index in place of the last good one.
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
 
     # ── Lookup ───────────────────────────────────────────────
 

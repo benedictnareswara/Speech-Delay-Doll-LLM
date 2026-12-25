@@ -19,7 +19,7 @@ CMD 0x03 ("play the Nth file") resolves by FAT write order instead — re-copy a
 card in a different order and every phrase shifts, which on this device means a
 child hears the wrong response. Never use 0x03 here.
 
-CLI smoke test (Milestone 3):
+CLI smoke test:
 
     python -m speechllm_device.hardware.dfplayer --folder 1 --track 7
     python -m speechllm_device.hardware.dfplayer --volume 20 --folder 2 --track 1
@@ -158,6 +158,24 @@ def parse_frame(data: bytes) -> Frame | None:
     return Frame(cmd=cmd, param=param)
 
 
+def take_frames(buffer: bytearray) -> list[Frame]:
+    """Remove and decode every complete frame in `buffer`.
+
+    An incomplete frame at the end stays for the next call. Bytes that do not
+    begin a frame are dropped one at a time, so line noise costs the bytes it
+    touched and not every frame after it.
+    """
+    frames = []
+    while len(buffer) >= FRAME_SIZE:
+        frame = parse_frame(bytes(buffer[:FRAME_SIZE]))
+        if frame is None:
+            del buffer[0]
+        else:
+            frames.append(frame)
+            del buffer[:FRAME_SIZE]
+    return frames
+
+
 # ── Serial transport ─────────────────────────────────────────
 
 
@@ -183,6 +201,8 @@ class DFPlayer:
         self._timeout = timeout
         self._boot_delay_s = boot_delay_s
         self._serial = None
+        self._rx = bytearray()
+        self._volume: int | None = None
 
     # ── Lifecycle ────────────────────────────────────────────
 
@@ -196,7 +216,11 @@ class DFPlayer:
             timeout=self._timeout,
             write_timeout=self._timeout,
         )
-        self.reset()
+        if not self.reset():
+            logger.warning(
+                "DFPlayer sent nothing after its reset. If playback is silent, check "
+                "that the module has power and that its TX and RX wires are crossed."
+            )
 
     def close(self) -> None:
         if self._serial is not None:
@@ -216,43 +240,54 @@ class DFPlayer:
 
     # ── Commands ─────────────────────────────────────────────
 
-    def _send(self, cmd: int, param: int = 0) -> None:
+    def _send(self, cmd: int, param: int = 0) -> list[Frame]:
         if self._serial is None:
             raise DFPlayerError("DFPlayer port is not open — call open() first")
         frame = build_frame(cmd, param)
         logger.debug("DFPlayer → %s", frame.hex(" "))
-        self._serial.reset_input_buffer()
         self._serial.write(frame)
         self._serial.flush()
         # The module drops commands sent back-to-back with no gap.
         time.sleep(0.05)
-        self._drain_notifications()
+        return self.poll()
 
-    def _drain_notifications(self) -> None:
-        """Read and log anything the module volunteered (errors, track-finished)."""
-        if self._serial is None or self._serial.in_waiting < FRAME_SIZE:
-            return
-        while self._serial.in_waiting >= FRAME_SIZE:
-            frame = parse_frame(self._serial.read(FRAME_SIZE))
-            if frame is None:
-                continue
+    def poll(self) -> list[Frame]:
+        """Read what the module has sent since the last call, and log any faults.
+
+        Errors arrive well after the command that caused them (a missing track is
+        reported once the card has been searched), so call this while waiting for
+        playback as well.
+        """
+        if self._serial is None:
+            return []
+        self._rx += self._serial.read(self._serial.in_waiting)
+        frames = take_frames(self._rx)
+        for frame in frames:
             if frame.is_error:
-                # Surfaced rather than raised: an error on one phrase should not
-                # take down the whole session in front of a child.
+                # Logged, not raised: one bad phrase should not end the session.
                 logger.error("DFPlayer error: %s", frame.error_text)
-            elif frame.cmd == NOTIFY_TRACK_FINISHED:
-                logger.debug("DFPlayer finished track %d", frame.param)
             elif frame.cmd == NOTIFY_SD_REMOVED:
                 logger.error("DFPlayer SD card removed")
+            elif frame.cmd == NOTIFY_INIT_DONE and self._volume is not None:
+                # It restarted by itself, usually after a dip in the 5V supply, and
+                # is back at its own default volume.
+                logger.warning("DFPlayer restarted; setting the volume again")
+                self.set_volume(self._volume)
+            else:
+                logger.debug("DFPlayer ← 0x%02X param %d", frame.cmd, frame.param)
+        return frames
 
-    def reset(self) -> None:
-        """Reset the module and wait for the SD card to mount."""
-        self._send(CMD_RESET)
+    def reset(self) -> bool:
+        """Reset the module and wait for its card to mount. True if it answered."""
+        self.poll()  # leftovers from before the reset are not an answer to it
+        answer = self._send(CMD_RESET)
         time.sleep(self._boot_delay_s)
+        return bool(answer + self.poll())
 
     def set_volume(self, volume: int) -> None:
         """Set output volume, 0-30."""
         volume = max(0, min(VOLUME_MAX, volume))
+        self._volume = volume
         self._send(CMD_SET_VOLUME, volume)
 
     def play(self, folder: int, track: int) -> None:
@@ -299,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Playing /{args.folder:02d}/{args.track:03d}.mp3 at volume {volume}")
         player.play(args.folder, args.track)
         time.sleep(args.wait)
+        player.poll()
     return 0
 
 

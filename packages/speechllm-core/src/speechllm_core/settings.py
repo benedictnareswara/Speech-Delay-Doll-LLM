@@ -53,7 +53,11 @@ def _load_device_env() -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip())
+        value = value.strip()
+        # systemd drops surrounding quotes, so a hand-started run must as well.
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key.strip(), value)
 
 
 _load_device_env()
@@ -63,12 +67,23 @@ def _env_str(key: str, default: str) -> str:
     return os.getenv(key, default)
 
 
+def _number(key: str, default, kind):
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    try:
+        return kind(raw)
+    except ValueError:
+        wanted = "a whole number" if kind is int else "a number"
+        raise ValueError(f"{key}={raw!r} is not {wanted}") from None
+
+
 def _env_int(key: str, default: int) -> int:
-    return int(os.getenv(key, str(default)))
+    return _number(key, default, int)
 
 
 def _env_float(key: str, default: float) -> float:
-    return float(os.getenv(key, str(default)))
+    return _number(key, default, float)
 
 
 def _env_path(key: str, default: Path) -> Path:
@@ -105,6 +120,14 @@ class Settings:
     )
 
     # ── Speech recognition ───────────────────────────────────
+    # "whisper": Whisper writes text, which is matched to a label.
+    # "sounds": Whisper's encoder and a classifier for our labels. Better on bare
+    # syllables, but trained on synthetic voices only. See input/sounds.py.
+    recognizer: str = field(default_factory=lambda: _env_str("RECOGNIZER", "whisper"))
+    # The classifier stays silent below this estimated chance of being right.
+    sounds_min_confidence: float = field(
+        default_factory=lambda: _env_float("SOUNDS_MIN_CONFIDENCE", 0.5)
+    )
     stt_model_size: str = field(default_factory=lambda: _env_str("STT_MODEL_SIZE", "tiny"))
     stt_language: str = field(default_factory=lambda: _env_str("STT_LANGUAGE", "id"))
     stt_compute_type: str = field(
@@ -118,11 +141,9 @@ class Settings:
     stt_max_new_tokens: int = field(default_factory=lambda: _env_int("STT_MAX_NEW_TOKENS", 16))
 
     # ── Phoneme extraction ───────────────────────────────────
+    # Whisper's mean token probability, which is low even for words it gets right.
     phoneme_confidence_threshold: float = field(
-        default_factory=lambda: _env_float("PHONEME_CONFIDENCE_THRESHOLD", 0.4)
-    )
-    phoneme_fuzzy_max_distance: int = field(
-        default_factory=lambda: _env_int("PHONEME_FUZZY_MAX_DISTANCE", 1)
+        default_factory=lambda: _env_float("PHONEME_CONFIDENCE_THRESHOLD", 0.25)
     )
 
     # ── Phrase bank ──────────────────────────────────────────
@@ -174,6 +195,21 @@ class Settings:
     )
     # "null" | "dfplayer"
     audio_sink: str = field(default_factory=lambda: _env_str("AUDIO_SINK", "null"))
+    # A cough, the TV or adults talking reach the same "say something" prompts as
+    # a child's unclear sound. After this many in a row the device stays silent
+    # until it recognises a sound or none has arrived for noise_quiet_s.
+    # 0 always answers.
+    noise_prompt_limit: int = field(default_factory=lambda: _env_int("NOISE_PROMPT_LIMIT", 5))
+    noise_quiet_s: float = field(default_factory=lambda: _env_float("NOISE_QUIET_S", 30.0))
+    # Transcripts of what was heard, never audio. Rotated at the size limit with
+    # one older file kept, so at most twice that is on disk.
+    interaction_log_enabled: bool = field(
+        default_factory=lambda: _env_str("INTERACTION_LOG_ENABLED", "1").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    interaction_log_max_kb: int = field(
+        default_factory=lambda: _env_int("INTERACTION_LOG_MAX_KB", 1024)
+    )
     interaction_log: Path = field(
         default_factory=lambda: _env_path(
             "INTERACTION_LOG", REPO_ROOT / "logs" / "interactions.jsonl"

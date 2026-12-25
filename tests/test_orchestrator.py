@@ -6,12 +6,18 @@ a fake VAD and a fake recognizer — no microphone, no ONNX, no DFPlayer. This i
 what makes the device logic testable on a laptop.
 """
 
+import json
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
+import speechllm_device.pipeline.orchestrator as orchestrator_module
 from speechllm_core.bank.numbering import UiSound
 from speechllm_core.routing.router import SemanticRouter, TherapyResponse
 from speechllm_device.input.stt import RecognitionResult
 from speechllm_device.output.base import UnspeakableResponse
-from speechllm_device.pipeline.orchestrator import Orchestrator
+from speechllm_device.pipeline.interaction_log import InteractionLog
+from speechllm_device.pipeline.orchestrator import MAX_CONSECUTIVE_STT_FAILURES, Orchestrator
 from speechllm_device.pipeline.segmenter import Segmenter
 
 FRAME = 512
@@ -27,12 +33,14 @@ class FakeCapture:
             self.script += [(np.full(FRAME, 5000, np.int16), True)] * speech_frames
             self.script += [(np.zeros(FRAME, np.int16), False)] * gap_frames
         self.drains = 0
+        self.on_drain = lambda: None
 
     def frames(self, timeout: float = 1.0):
         yield from (f for f, _ in self.script)
 
     def drain(self) -> int:
         self.drains += 1
+        self.on_drain()
         return 0
 
 
@@ -52,48 +60,54 @@ class FakeVAD:
 
 
 class FakeSTT:
-    def __init__(self, words: list[str], *, fail: bool = False):
+    def __init__(self, words: list[str], *, failures: int = 0):
         self._words = words
         self._i = 0
-        self._fail = fail
+        self._failures = failures
         self.calls = 0
 
     def transcribe(self, audio):
         self.calls += 1
         assert audio.dtype == np.int16, f"recognizer got {audio.dtype}, expected int16"
         assert audio.ndim == 1
-        if self._fail:
+        if self.calls <= self._failures:
             raise RuntimeError("simulated transcription failure")
         word = self._words[self._i % len(self._words)]
         self._i += 1
-        return RecognitionResult(text=word, confidence=0.88, is_partial=False)
+        return RecognitionResult(text=word, confidence=0.88)
 
 
 class RecordingSink:
-    """Records what was spoken and when, to assert on mic gating."""
+    """Records what was played, and whether anything can still be sounding."""
 
     def __init__(self, *, unspeakable: bool = False):
         self.spoken: list[TherapyResponse] = []
         self.ui: list[UiSound] = []
-        self.closed = False
+        self.sounding = False
+        self.sounding_at_drain: list[bool] = []
         self._unspeakable = unspeakable
 
     def speak(self, response: TherapyResponse) -> float:
         if self._unspeakable:
             raise UnspeakableResponse("no track for this response")
         self.spoken.append(response)
+        self.sounding = False
         return 0.0
 
-    def play_ui(self, sound: UiSound) -> None:
+    def play_ui(self, sound: UiSound, *, wait: bool = False) -> None:
         self.ui.append(sound)
+        self.sounding = not wait
 
     def close(self) -> None:
-        self.closed = True
+        pass
 
 
-def build(words, *, utterances=1, sink=None, stt=None, thinking_gap_ms=0, **capture_kwargs):
-    capture = FakeCapture(utterances=utterances, **capture_kwargs)
+def build(
+    words, *, utterances=1, sink=None, stt=None, thinking_gap_ms=0, log=None, **noise_options
+):
+    capture = FakeCapture(utterances=utterances)
     sink = sink or RecordingSink()
+    capture.on_drain = lambda: sink.sounding_at_drain.append(sink.sounding)
     orchestrator = Orchestrator(
         capture,
         FakeVAD(capture.script),
@@ -101,9 +115,10 @@ def build(words, *, utterances=1, sink=None, stt=None, thinking_gap_ms=0, **capt
         SemanticRouter(),
         sink,
         Segmenter(min_speech_ms=150, max_speech_ms=3000, silence_ms=500),
-        log_path=None,
+        log=log,
         cooldown_ms=0,   # skip the real cooldown sleep; gating is asserted via drain()
         thinking_gap_ms=thinking_gap_ms,
+        **noise_options,
     )
     return orchestrator, capture, sink
 
@@ -179,41 +194,43 @@ def _run(words, *, utterances, thinking_gap_ms):
 class TestMicGating:
     """The device must never hear itself."""
 
-    def test_capture_is_drained_after_speaking(self):
-        orchestrator, capture, _ = build(["ma"])
-        orchestrator.run()
-        assert capture.drains == 1, "audio buffered while speaking was not discarded"
-
-    def test_vad_is_reset_after_speaking(self):
-        # Silero carries LSTM state; without a reset the device's own voice
-        # becomes leading context for the child's next sound.
-        orchestrator, _, _ = build(["ma"])
-        vad = orchestrator._vad
-        orchestrator.run()
-        assert vad.resets >= 1
-
-    def test_drain_and_reset_happen_once_per_utterance(self):
+    def test_capture_is_drained_after_the_greeting_and_every_reply(self):
         orchestrator, capture, _ = build(["ma", "susu", "a"], utterances=3)
         vad = orchestrator._vad
         orchestrator.run()
-        assert capture.drains == 3
-        assert vad.resets == 3
+        # Silero carries LSTM state, so it is reset at the same points.
+        assert capture.drains == 4
+        assert vad.resets == 4
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param({}, id="reply"),
+            pytest.param({"sink": RecordingSink(unspeakable=True)}, id="error sound"),
+            pytest.param({"stt": FakeSTT(["ma"], failures=2)}, id="transcription fails twice"),
+            pytest.param({"stt": FakeSTT(["zzzz"]), "noise_limit": 1}, id="noise is ignored"),
+        ],
+    )
+    def test_nothing_is_sounding_when_the_microphone_reopens(self, options):
+        orchestrator, _, sink = build(["ma"], utterances=3, **options)
+        orchestrator.run()
+        assert sink.sounding_at_drain == [False] * 4
 
 
 class TestFailureHandling:
-    def test_stt_failure_does_not_stop_the_session(self):
-        orchestrator, _, sink = build(
-            ["ma"], utterances=2, stt=FakeSTT(["ma"], fail=True)
-        )
+    def test_one_stt_failure_does_not_stop_the_session(self):
+        orchestrator, _, sink = build(["ma"], utterances=2, stt=FakeSTT(["ma"], failures=1))
         orchestrator.run()
-        assert orchestrator.stats.stt_failures == 2
-        assert orchestrator.stats.responses == 0
+        assert orchestrator.stats.stt_failures == 1
+        assert orchestrator.stats.responses == 1
         assert UiSound.ERROR in sink.ui
 
-    def test_stt_failure_still_closes_the_mic_gate(self):
-        orchestrator, capture, _ = build(["ma"], stt=FakeSTT(["ma"], fail=True))
-        orchestrator.run()
-        assert capture.drains == 1, "a failed turn must still drain and reset"
+    def test_repeated_stt_failures_end_the_session(self):
+        orchestrator, _, sink = build(["ma"], utterances=9, stt=FakeSTT(["ma"], failures=9))
+        with pytest.raises(RuntimeError, match="simulated"):
+            orchestrator.run()
+        assert orchestrator.stats.stt_failures == MAX_CONSECUTIVE_STT_FAILURES
+        assert sink.ui.count(UiSound.ERROR) == 1, "asked the child to try again for nothing"
 
     def test_unspeakable_response_is_counted_not_raised(self):
         orchestrator, _, sink = build(["ma"], sink=RecordingSink(unspeakable=True))
@@ -226,39 +243,82 @@ class TestFailureHandling:
         orchestrator.run()
         assert orchestrator.stats.noise_rejects == 1
         assert sink.spoken[0].source == "fallback"
-        # A fallback still has a track: the child always hears something.
         assert sink.spoken[0].bank_phoneme == "NOISE"
 
 
-class TestInteractionLog:
-    def test_writes_one_jsonl_record_per_turn(self, tmp_path):
-        import json
+class TestPersistentNoise:
+    """A television reaches the same prompts as a child's unclear sound."""
 
-        log = tmp_path / "interactions.jsonl"
-        capture = FakeCapture(utterances=2)
-        orchestrator = Orchestrator(
-            capture,
-            FakeVAD(capture.script),
-            FakeSTT(["ma", "susu"]),
-            SemanticRouter(),
-            RecordingSink(),
-            Segmenter(min_speech_ms=150, max_speech_ms=3000, silence_ms=500),
-            log_path=log,
-            cooldown_ms=0,
+    def test_goes_quiet_after_the_limit(self):
+        orchestrator, _, sink = build(["zzzz"], utterances=6, noise_limit=3, noise_quiet_s=60)
+        orchestrator.run()
+        assert len(sink.spoken) == 3
+        assert sink.ui.count(UiSound.THINKING) == 3, "chimed at noise it then ignored"
+        assert orchestrator.stats.noise_rejects == 6
+        assert orchestrator.stats.noise_ignored == 3
+
+    def test_a_recognised_sound_is_answered_and_starts_the_count_again(self):
+        words = ["zzzz", "zzzz", "zzzz", "ma", "zzzz", "zzzz", "zzzz"]
+        orchestrator, _, sink = build(words, utterances=7, noise_limit=2, noise_quiet_s=60)
+        orchestrator.run()
+        assert [r.phoneme for r in sink.spoken] == ["NOISE", "NOISE", "MA", "NOISE", "NOISE"]
+
+    def test_answers_again_after_a_quiet_spell(self, monkeypatch):
+        clock = SimpleNamespace(now=1000.0)
+        monkeypatch.setattr(
+            orchestrator_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
+        )
+
+        class STT(FakeSTT):
+            def transcribe(self, audio):
+                result = super().transcribe(audio)
+                if self.calls == 3:
+                    clock.now += 60
+                return result
+
+        orchestrator, _, sink = build(
+            [], utterances=5, stt=STT(["zzzz"]), noise_limit=1, noise_quiet_s=30
+        )
+        orchestrator.run()
+        # Answered, ignored twice, then answered once more after the gap.
+        assert len(sink.spoken) == 2
+        assert orchestrator.stats.noise_ignored == 3
+
+    def test_zero_always_answers(self):
+        orchestrator, _, sink = build(["zzzz"], utterances=8, noise_limit=0)
+        orchestrator.run()
+        assert len(sink.spoken) == 8
+
+
+class TestInteractionLog:
+    def test_writes_one_jsonl_record_per_answered_sound(self, tmp_path):
+        path = tmp_path / "interactions.jsonl"
+        orchestrator, _, _ = build(
+            ["ma", "zzzz", "zzzz"],
+            utterances=3,
+            noise_limit=1,
+            log=InteractionLog(path, max_bytes=100_000),
         )
         orchestrator.run()
 
-        records = [json.loads(line) for line in log.read_text().splitlines()]
-        assert len(records) == 2
-        assert records[0]["phoneme"] == "MA"
-        assert records[0]["transcript"] == "ma"
-        assert "total_ms" in records[0]
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        # The third was ignored as persistent noise, so it takes no space.
+        assert [r["phoneme"] for r in records] == ["MA", "NOISE"]
+        assert [r["transcript"] for r in records] == ["ma", "zzzz"]
+        assert [r["spoken"] for r in records] == [True, True]
 
     def test_unwritable_log_does_not_break_the_session(self, tmp_path):
         # A full or read-only filesystem must not end a therapy session.
         blocked = tmp_path / "file.txt"
         blocked.write_text("not a directory")
-        orchestrator, _, sink = build(["ma"])
-        orchestrator._log_path = blocked / "nested" / "log.jsonl"
+        orchestrator, _, sink = build(
+            ["ma"], log=InteractionLog(blocked / "log.jsonl", max_bytes=1000)
+        )
         orchestrator.run()
         assert len(sink.spoken) == 1
+
+    def test_transcripts_stay_out_of_the_journal(self, caplog):
+        caplog.set_level("INFO")
+        orchestrator, _, _ = build(["zzzz"])
+        orchestrator.run()
+        assert "zzzz" not in caplog.text

@@ -1,62 +1,20 @@
 """
-Phoneme Extractor
+Phoneme extractor
 
-Maps raw speech-recognition text to canonical phoneme categories.
-Tailored for Indonesian children aged 18–36 months (early words stage).
+Maps recognizer text to one of the labels that the device can answer: single
+vowels, simple syllables, a few early words, babble, or NOISE.
 
-This is the semantic chokepoint of the whole system: everything downstream
-(intents, templates, phrase-bank tracks) is keyed on the labels produced here,
-so adding a label means updating routing/intents.py and routing/templates.py
+Everything downstream (intents, templates, phrase-bank tracks) is keyed on these
+labels, so adding one means updating routing/intents.py and routing/templates.py
 in lockstep. tools/verify_bank.py enforces that.
-
-At this stage, children typically produce:
-- Clear vowels: A, I, U, E, O
-- Bilabial consonants: M, B, P
-- Early CVCV words: Mama, Papa, Baba
-- Dental/alveolar: D, T, N
-- Some early words: mau, itu, ini
 """
 
 import logging
+import re
+from collections import Counter
 from dataclasses import dataclass
 
-from speechllm_core.settings import settings
-
 logger = logging.getLogger(__name__)
-
-
-def levenshtein_distance(a: str, b: str) -> int:
-    """Edit distance between two short strings.
-
-    Hand-rolled rather than pulled from python-Levenshtein. That package's only
-    use here was this one two-argument call, and it drags in the rapidfuzz C
-    extension — a native wheel that has to build on aarch64 and has already
-    broken one Orange Pi install. Without it `speechllm-core` has no
-    third-party dependencies at all.
-
-    Inputs are capped at 5 characters against keys of at most 6, so the two-row
-    DP is free next to Whisper's 0.8–2.5 s.
-    """
-    if a == b:
-        return 0
-    if not a:
-        return len(b)
-    if not b:
-        return len(a)
-
-    previous = list(range(len(b) + 1))
-    for i, char_a in enumerate(a, start=1):
-        current = [i]
-        for j, char_b in enumerate(b, start=1):
-            current.append(
-                min(
-                    previous[j] + 1,                      # deletion
-                    current[j - 1] + 1,                   # insertion
-                    previous[j - 1] + (char_a != char_b),  # substitution
-                )
-            )
-        previous = current
-    return previous[-1]
 
 
 @dataclass
@@ -68,9 +26,7 @@ class PhonemeResult:
     category: str        # "vowel", "syllable", "early_word", "noise"
 
 
-# ── Exact Match Map ──────────────────────────────────────────
 # Maps recognizer text output → (canonical_phoneme, category)
-# Ordered by frequency in Indonesian child speech (18-36mo)
 PHONEME_MAP: dict[str, tuple[str, str]] = {
     # ── Pure Vowels ──
     "a":     ("A", "vowel"),
@@ -111,6 +67,7 @@ PHONEME_MAP: dict[str, tuple[str, str]] = {
     "dada":  ("DA", "syllable"),
     "ta":    ("TA", "syllable"),
     "tah":   ("TA", "syllable"),
+    "tata":  ("TA", "syllable"),
     "na":    ("NA", "syllable"),
     "nah":   ("NA", "syllable"),
 
@@ -141,6 +98,7 @@ PHONEME_MAP: dict[str, tuple[str, str]] = {
 
     # ── Melodic Jargon (common babble patterns) ──
     "la":     ("JARGON", "jargon"),
+    "lala":   ("JARGON", "jargon"),
     "lalala": ("JARGON", "jargon"),
     "nana":   ("NA", "syllable"),
     "dede":   ("DA", "syllable"),
@@ -148,73 +106,52 @@ PHONEME_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+_NOT_LETTERS = re.compile(r"[\W\d_]+")
+_LONG_VOWEL = re.compile(r"([aiueo])\1+")
+_REPEATED = re.compile(r"(\w{1,3}?)\1{2,}")
+
+# Laughter, which would otherwise shrink to the vowel "ha".
+_LAUGHTER = re.compile(r"(h[aiueo])\1+")
+
+
+def _syllables(raw_text: str) -> list[str]:
+    """Split recognizer text into comparable words.
+
+    Whisper writes sentences, so the same sound comes back as "Ma!", "ma, ma" or
+    "Maaaa". Punctuation goes, held vowels shrink to one letter, and a word that
+    is one syllable three or more times ("mamama") shrinks to that syllable.
+    """
+    words = _NOT_LETTERS.sub(" ", raw_text.lower()).split()
+    words = [_LONG_VOWEL.sub(r"\1", word) for word in words]
+    return [
+        m.group(1)
+        if (m := _REPEATED.fullmatch(word)) and not _LAUGHTER.fullmatch(word)
+        else word
+        for word in words
+    ]
+
+
 def extract_phoneme(raw_text: str, recognizer_confidence: float) -> PhonemeResult:
+    """Map recognizer text to a canonical phoneme, or NOISE.
+
+    Every word is looked up and the most frequent label wins, the earliest on a
+    tie. More than half of the words have to match, which keeps a sentence spoken
+    near the device from counting because it happens to contain "ini" or "mau".
+
+    Near misses are not accepted. One edit turns a short sound into almost any
+    other ("dia" and "da", "nama" and "mama"), and it is not worth it for the
+    longer words either: "makin" and "makan" are both ordinary Indonesian.
     """
-    Extract canonical phoneme from recognized text.
+    words = _syllables(raw_text)
+    matches = [PHONEME_MAP[word] for word in words if word in PHONEME_MAP]
+    if 2 * len(matches) <= len(words):
+        logger.debug("No phoneme match for %r", raw_text)
+        return PhonemeResult(phoneme="NOISE", confidence=0.0, raw_text=raw_text, category="noise")
 
-    Strategy:
-    1. Try exact match in PHONEME_MAP
-    2. Try fuzzy match (Levenshtein distance ≤ threshold)
-    3. Fall back to NOISE
-
-    Args:
-        raw_text: Lowercase text from the speech recognizer.
-        recognizer_confidence: Recognizer confidence (0.0–1.0).
-
-    Returns:
-        PhonemeResult with canonical phoneme label.
-    """
-    text = raw_text.strip().lower()
-
-    # Empty input → noise
-    if not text:
-        return PhonemeResult(
-            phoneme="NOISE", confidence=0.0,
-            raw_text=raw_text, category="noise"
-        )
-
-    # ── 1. Exact Match ───────────────────────────────────────
-    if text in PHONEME_MAP:
-        phoneme, category = PHONEME_MAP[text]
-        return PhonemeResult(
-            phoneme=phoneme,
-            confidence=recognizer_confidence,
-            raw_text=raw_text,
-            category=category,
-        )
-
-    # ── 2. Fuzzy Match ───────────────────────────────────────
-    # Only attempt for short strings (babbling is typically 1-4 chars)
-    if len(text) <= 5:
-        best_match = None
-        best_distance = settings.phoneme_fuzzy_max_distance + 1
-
-        for key in PHONEME_MAP:
-            dist = levenshtein_distance(text, key)
-            if dist <= settings.phoneme_fuzzy_max_distance and dist < best_distance:
-                best_distance = dist
-                best_match = key
-
-        if best_match is not None:
-            phoneme, category = PHONEME_MAP[best_match]
-            # Reduce confidence for fuzzy matches
-            adjusted_confidence = recognizer_confidence * (1.0 - 0.3 * best_distance)
-            logger.debug("Fuzzy match: '%s' → '%s' (dist=%d)", text, best_match, best_distance)
-            return PhonemeResult(
-                phoneme=phoneme,
-                confidence=adjusted_confidence,
-                raw_text=raw_text,
-                category=category,
-            )
-
-    # ── 3. Multi-word input → take first word ────────────────
-    words = text.split()
-    if len(words) > 1:
-        return extract_phoneme(words[0], recognizer_confidence)
-
-    # ── 4. Fall back to NOISE ────────────────────────────────
-    logger.debug("No phoneme match for: '%s'", text)
+    [((phoneme, category), _)] = Counter(matches).most_common(1)
     return PhonemeResult(
-        phoneme="NOISE", confidence=0.0,
-        raw_text=raw_text, category="noise"
+        phoneme=phoneme,
+        confidence=recognizer_confidence,
+        raw_text=raw_text,
+        category=category,
     )

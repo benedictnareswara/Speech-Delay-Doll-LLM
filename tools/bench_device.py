@@ -66,14 +66,20 @@ def load_wavs(directory: Path) -> list[np.ndarray]:
 
 def record_clips(count: int, out_dir: Path, duration_s: float = 2.0) -> None:
     import sounddevice as sd
+    import soxr
+    from speechllm_core.settings import settings
+    from speechllm_device.input.capture import find_input_device
 
+    device = find_input_device(settings.audio_input_device)
+    rate = settings.audio_capture_rate or SAMPLE_RATE
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"Recording {count} clips of {duration_s}s into {out_dir}")
     for i in range(count):
         input(f"  [{i + 1}/{count}] press Enter, then make a sound...")
-        audio = sd.rec(int(SAMPLE_RATE * duration_s), samplerate=SAMPLE_RATE,
-                       channels=1, dtype="int16")
+        audio = sd.rec(int(rate * duration_s), samplerate=rate,
+                       channels=1, dtype="int16", device=device)
         sd.wait()
+        audio = soxr.resample(audio[:, 0], rate, SAMPLE_RATE)
         path = out_dir / f"clip_{i:02d}.wav"
         with wave.open(str(path), "wb") as wf:
             wf.setnchannels(1)
@@ -92,7 +98,7 @@ def report(name: str, timings: list[float], budget_ms: float | None = None) -> N
     p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
     verdict = ""
     if budget_ms is not None:
-        verdict = "  ✅" if p95 <= budget_ms else f"  ⚠️  over {budget_ms:.0f}ms budget"
+        verdict = "  ok" if p95 <= budget_ms else f"  over {budget_ms:.0f}ms budget"
     print(f"  {name:<22} p50={p50:7.1f}ms  p95={p95:7.1f}ms  max={ordered[-1]:7.1f}ms{verdict}")
 
 
@@ -129,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         clips = synthetic_clips(args.count)
         print(f"Using {len(clips)} synthetic clips.")
         print("  Note: synthetic tones are not speech; Whisper will mostly return empty")
-        print("  text. Timings are still representative — use --wav-dir for realism.\n")
+        print("  text, which is faster than decoding words. Use --wav-dir for a real number.\n")
 
     import platform
 
@@ -137,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"CPU count: {__import__('os').cpu_count()}\n")
 
     from speechllm_core.detection.phonemes import extract_phoneme
-    from speechllm_core.routing.templates import pick_template_variant
+    from speechllm_core.routing.router import SemanticRouter
     from speechllm_core.settings import settings
 
     # ── Load ─────────────────────────────────────────────────
@@ -147,12 +153,13 @@ def main(argv: list[str] | None = None) -> int:
     vad = SileroVAD(str(settings.vad_model_path))
     vad_load = (time.monotonic() - t0) * 1000
 
-    from speechllm_device.input.stt import WhisperRecognizer
+    from speechllm_device.input.stt import build_recognizer
 
     t0 = time.monotonic()
-    recognizer = WhisperRecognizer()
+    recognizer = build_recognizer()
+    router = SemanticRouter()
     stt_load = (time.monotonic() - t0) * 1000
-    print(f"Model load: VAD {vad_load:.0f}ms, Whisper {stt_load:.0f}ms\n")
+    print(f"Model load: VAD {vad_load:.0f}ms, recognizer {stt_load:.0f}ms\n")
 
     # ── Warm up ──────────────────────────────────────────────
     for clip in clips[: args.warmup]:
@@ -167,8 +174,6 @@ def main(argv: list[str] | None = None) -> int:
 
     block = settings.audio_block_size
     for clip in clips:
-        started = time.monotonic()
-
         t0 = time.monotonic()
         for i in range(0, len(clip) - block, block):
             vad.detect(clip[i : i + block])
@@ -182,35 +187,35 @@ def main(argv: list[str] | None = None) -> int:
         transcripts.append(result.text)
 
         t0 = time.monotonic()
-        phoneme = extract_phoneme(result.text, result.confidence)
-        pick_template_variant(phoneme.phoneme)
+        router.route(extract_phoneme(result.text, result.confidence))
         route_ms.append((time.monotonic() - t0) * 1000)
 
-        total_ms.append((time.monotonic() - started) * 1000)
+        # The VAD keeps up with the microphone while the child is still talking,
+        # so its time is not part of the wait for a reply.
+        total_ms.append(stt_ms[-1] + route_ms[-1])
 
     print(f"Results over {len(clips)} clips:")
     report("VAD (per frame)", vad_ms, budget_ms=10)
-    report("Whisper transcribe", stt_ms, budget_ms=2500)
+    report(f"recognizer ({settings.recognizer})", stt_ms, budget_ms=2500)
     report("phoneme + route", route_ms, budget_ms=5)
-    report("pipeline total", total_ms)
+    report("reply decision", total_ms)
 
     endpoint = settings.vad_silence_ms
     p95_total = sorted(total_ms)[min(len(total_ms) - 1, int(len(total_ms) * 0.95))]
     perceived = p95_total + endpoint
     print(f"\nPerceived latency (p95 + {endpoint}ms endpoint wait): {perceived:.0f}ms")
     if perceived < 2000:
-        print("  ✅ Comfortable for a toddler.")
+        print("  Comfortable.")
     elif perceived < 3000:
-        print("  ⚠️  Workable, but keep the thinking chime and consider VAD_SILENCE_MS=350.")
+        print("  Workable, but keep the thinking chime and consider VAD_SILENCE_MS=350.")
     else:
-        print("  ❌ Too slow.")
+        print("  Too slow.")
         print("     Note: shortening VAD_MAX_SPEECH_MS will NOT help. Whisper pads")
         print("     every clip to a 30s window, so a 0.4s 'ma' costs the same as a")
         print("     25s sentence — which is why p50/p95/max above are nearly equal.")
         print("     Check the CPU governor first (cheap):")
         print("       cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-        print("     Then consider whisper.cpp tiny, or a keyword spotter — this")
-        print("     vocabulary is 21 short labels, not open-ended speech.")
+        print("     Then try RECOGNIZER=sounds, which skips Whisper's text decoder.")
 
     rss = memory_mb()
     if rss:

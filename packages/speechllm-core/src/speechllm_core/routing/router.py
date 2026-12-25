@@ -13,16 +13,13 @@ exactly which pre-rendered phrase was chosen. The device maps that pair to a
 track number; it never matches on the text.
 """
 
-import logging
-import time
+import random
 from dataclasses import dataclass
 
 from speechllm_core.detection.phonemes import PhonemeResult
 from speechllm_core.routing.intents import get_intent
-from speechllm_core.routing.templates import get_noise_fallback_variant, pick_template_variant
+from speechllm_core.routing.templates import pick_template_variant
 from speechllm_core.settings import settings
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -32,8 +29,7 @@ class TherapyResponse:
     source: str                  # "template" | "fallback"
     phoneme: str                 # detected phoneme
     intent_category: str         # therapeutic intent category
-    technique: str               # "expansion" | "modeling" | "redirect"
-    latency_ms: float            # time to generate response
+    technique: str               # see routing/intents.py
     confidence: float            # detection confidence
 
     # Which pre-rendered phrase this is, for SD-card playback. Always set now
@@ -44,65 +40,36 @@ class TherapyResponse:
 
 
 class SemanticRouter:
-    """
-    Routes detected phonemes to therapeutic responses.
+    """Routes detected phonemes to therapeutic responses.
 
-    Flow:
-    1. Reject noise / low-confidence detections
-    2. Look up TherapeuticIntent
-    3. Pick a template variant and report which one
+    Remembers the last variant played from each pool, so a child who repeats a
+    sound does not hear the same phrase twice in a row for it. Pass a seeded
+    `rng` for a reproducible sequence.
     """
+
+    def __init__(self, rng: random.Random | None = None):
+        self._rng = rng
+        self._last_variant: dict[str, int] = {}
 
     def route(self, phoneme_result: PhonemeResult) -> TherapyResponse:
-        """
-        Route a phoneme detection to a therapeutic response.
-
-        Args:
-            phoneme_result: Output from phoneme_extractor.
-
-        Returns:
-            TherapyResponse identifying a track on the SD card.
-        """
-        start = time.monotonic()
-
-        # ── 1. Reject noise / low confidence ─────────────────
-        if (phoneme_result.phoneme == "NOISE"
-                or phoneme_result.confidence < settings.phoneme_confidence_threshold):
-            return self._make_fallback_response(phoneme_result, start)
-
-        # ── 2. Look up intent ────────────────────────────────
-        intent = get_intent(phoneme_result.phoneme)
-
-        # ── 3. Template response ─────────────────────────────
-        bank_phoneme, variant, text = pick_template_variant(phoneme_result.phoneme)
-        elapsed = (time.monotonic() - start) * 1000
+        """Choose a response, falling back to the NOISE pool when unsure."""
+        recognized = (
+            phoneme_result.phoneme != "NOISE"
+            and phoneme_result.confidence >= settings.phoneme_confidence_threshold
+        )
+        label = phoneme_result.phoneme if recognized else "NOISE"
+        intent = get_intent(label)
+        bank_phoneme, variant, text = pick_template_variant(
+            label, avoid=self._last_variant.get(label), rng=self._rng
+        )
+        self._last_variant[bank_phoneme] = variant
 
         return TherapyResponse(
             text=text,
-            source="template",
+            source="template" if recognized else "fallback",
             phoneme=phoneme_result.phoneme,
             intent_category=intent.category,
             technique=intent.technique,
-            latency_ms=elapsed,
-            confidence=phoneme_result.confidence,
-            bank_phoneme=bank_phoneme,
-            bank_variant=variant,
-        )
-
-    def _make_fallback_response(
-        self, phoneme_result: PhonemeResult, start: float
-    ) -> TherapyResponse:
-        """Generate a gentle fallback for noise/low-confidence input."""
-        bank_phoneme, variant, text = get_noise_fallback_variant()
-        elapsed = (time.monotonic() - start) * 1000
-
-        return TherapyResponse(
-            text=text,
-            source="fallback",
-            phoneme=phoneme_result.phoneme,
-            intent_category="noise_fallback",
-            technique="redirect",
-            latency_ms=elapsed,
             confidence=phoneme_result.confidence,
             bank_phoneme=bank_phoneme,
             bank_variant=variant,

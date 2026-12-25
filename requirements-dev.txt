@@ -1,0 +1,12 @@
+# Development install: both packages from this checkout, plus the test tools.
+#
+#   pip install -r requirements-dev.txt
+#
+# Run it from the repository root. The device installs from
+# deploy/orangepi/requirements-device.txt, not from this file.
+
+-e packages/speechllm-core
+-e packages/speechllm-device
+
+pytest>=8
+ruff>=0.9

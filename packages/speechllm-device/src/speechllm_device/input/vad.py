@@ -7,8 +7,15 @@ Runs entirely locally via ONNX Runtime (~2MB model).
 Two model generations are supported, detected at load time from the ONNX
 input signature:
 
-  * v5 and later — one combined `state` tensor, shape (2, 1, 128)
-  * v4 and earlier — separate LSTM `h` and `c` tensors, each (2, 1, 64)
+  * v5 and later — one combined `state` tensor, shape (2, 1, 128), and a
+    576-sample input: the last 64 samples of the previous frame, then the
+    512 new ones
+  * v4 and earlier — separate LSTM `h` and `c` tensors, each (2, 1, 64), and
+    the bare 512-sample frame
+
+The ONNX input length is dynamic, so v5 accepts a bare 512-sample frame without
+complaint and returns wrong probabilities. The context cannot be inferred from
+the signature; it comes from Silero's own OnnxWrapper.
 
 That detection is not gold-plating. `setup_models.py` fetches the model from
 GitHub, and the upstream file changed generation in place: a device staged
@@ -37,6 +44,9 @@ class SileroVAD:
 
     # Silero VAD expects 512-sample windows at 16kHz
     WINDOW_SIZE = 512
+
+    # Samples of the previous frame that v5+ expects ahead of each new one.
+    _CONTEXT_SIZE = 64
 
     # State tensor shapes, per model generation.
     _STATE_SHAPE = (2, 1, 128)   # v5+: combined
@@ -79,18 +89,20 @@ class SileroVAD:
         Returns:
             (is_speech, confidence) where confidence is 0.0–1.0.
         """
-        # Normalize int16 → float32 in [-1, 1]
-        audio_float = audio_chunk.astype(np.float32) / 32768.0
-
-        # Ensure correct shape: (1, WINDOW_SIZE)
-        if audio_float.ndim == 1:
-            audio_float = audio_float[np.newaxis, :]
+        if audio_chunk.size != self.WINDOW_SIZE:
+            raise ValueError(
+                f"Silero VAD needs {self.WINDOW_SIZE} samples per frame, got {audio_chunk.size}"
+            )
+        # Normalize int16 → float32 in [-1, 1], shape (1, WINDOW_SIZE)
+        audio_float = audio_chunk.reshape(1, -1).astype(np.float32) / 32768.0
 
         sr = np.array([self._sample_rate], dtype=np.int64)
 
         if self._combined_state:
+            windowed = np.concatenate([self._context, audio_float], axis=1)
+            self._context = audio_float[:, -self._CONTEXT_SIZE:]
             output, self._state = self._session.run(
-                None, {"input": audio_float, "state": self._state, "sr": sr}
+                None, {"input": windowed, "state": self._state, "sr": sr}
             )
         else:
             output, self._h, self._c = self._session.run(
@@ -104,6 +116,7 @@ class SileroVAD:
         """Reset internal state between utterances."""
         if self._combined_state:
             self._state = np.zeros(self._STATE_SHAPE, dtype=np.float32)
+            self._context = np.zeros((1, self._CONTEXT_SIZE), dtype=np.float32)
         else:
             self._h = np.zeros(self._HC_SHAPE, dtype=np.float32)
             self._c = np.zeros(self._HC_SHAPE, dtype=np.float32)

@@ -27,7 +27,7 @@ Hardware reference (pinouts, GPIO numbering, troubleshooting table) lives in [RE
 
 > **Buy a good OS card.** Cheap microSD cards corrupt when power is cut mid-write, and this project deliberately draws current spikes right next to the Pi. A Samsung Endurance or SanDisk High Endurance card is a few dollars more and saves you re-flashing.
 
-### ⚠️ Get the right image
+### Get the right image
 
 The Orange Pi Zero 3 uses the **Allwinner H618**, and its official images ship kernel **6.1.x**. Kernel **5.4.125** is the legacy BSP for **H616/H6** boards — Orange Pi Zero 2, Orange Pi 3 LTS.
 
@@ -70,7 +70,7 @@ Open **balenaEtcher**, select the `.img`, select the card, flash. It verifies th
 > When flashing finishes, Windows will pop up **"You need to format the disk in drive E: before you can use it."**
 > **Click Cancel.** The card now holds Linux ext4 partitions that Windows cannot read. Formatting destroys the flash you just did. Expect this dialog every time you insert the card from now on.
 
-**✅ Checkpoint:** Etcher reports "Flash Complete", and Windows offers to format the card when you re-insert it.
+**Checkpoint:** Etcher reports "Flash Complete", and Windows offers to format the card when you re-insert it.
 
 ---
 
@@ -115,7 +115,7 @@ uname -a && cat /proc/device-tree/model && free -h
 
 You want `aarch64`, kernel `6.1.x`, and a model string mentioning **Zero 3**. If the kernel reads 5.4.x, you have the wrong image — go back to Phase 0. It may still work well enough to continue, but expect Phase 3 to fail.
 
-**✅ Checkpoint:** SSH works, `uname -a` shows aarch64 with kernel 6.1.x, model reads Orange Pi Zero 3.
+**Checkpoint:** SSH works, `uname -a` shows aarch64 with kernel 6.1.x, model reads Orange Pi Zero 3.
 
 ### If it never appears: the serial console
 
@@ -139,7 +139,7 @@ Plug the USB-TTL adapter into either of the Pi's USB ports:
 ls -l /dev/ttyUSB*
 ```
 
-That's it. No device tree, no reboot, no overlay. Set `DFPLAYER_PORT=/dev/ttyUSB0` in `/etc/speechllm/device.env` after Phase 7, and wire the DFPlayer to the adapter instead of to header pins 8/10 (Phase 6 shows both).
+That's it. No device tree, no reboot, no overlay. Set `DFPLAYER_PORT` in `/etc/speechllm/device.env` after Phase 7. `/dev/ttyUSB0` works, but the number can change when the adapter is replugged; the name that `ls /dev/serial/by-id/` shows does not. Set it to that, and wire the DFPlayer to the adapter instead of to header pins 8/10 (Phase 6 shows both).
 
 The trade-off is one occupied USB port and a slightly less tidy build. For getting a working prototype in front of a child, take it.
 
@@ -166,7 +166,7 @@ sun50i-h616-disable-uart0.dtbo
 
 The prefix is the **GPIO bank**, not a word order quirk: `ph-uart5` is UART5 routed to the **PH** pins — `PH2`/`PH3`, header pins 8 and 10. The `pi-uart*` overlays map other UARTs onto port I pins and are not what you want.
 
-> ⚠️ **Do not guess this name.** Armbian builds for the same SoC call it `uart5-ph` or `uart5`; the official Orange Pi image calls it `ph-uart5`. U-Boot ignores an unknown overlay **silently** — no error, no serial port — which is exactly the symptom that sends you looking at your wiring instead of your config. Always take the name from the `ls` above.
+> **Do not guess this name.** Armbian builds for the same SoC call it `uart5-ph` or `uart5`; the official Orange Pi image calls it `ph-uart5`. U-Boot ignores an unknown overlay **silently** — no error, no serial port — which is exactly the symptom that sends you looking at your wiring instead of your config. Always take the name from the `ls` above.
 
 Enable it with `sudo orangepi-config` → **System → Hardware**, spacebar, save, reboot. Or edit the boot config directly:
 
@@ -185,7 +185,7 @@ Reboot, then check **both** of these — the second one matters:
 ls -l /dev/ttyS*
 ```
 
-> ⚠️ **`/dev/ttyS5` existing does not mean UART5 works.** The 8250 driver creates a node for every UART slot the SoC could have, overlay or not — a fresh Zero 3 shows `ttyS0` through `ttyS5` before you configure anything. Open one with no hardware behind it and you get `termios.error: (5, 'Input/output error')`.
+> **`/dev/ttyS5` existing does not mean UART5 works.** The 8250 driver creates a node for every UART slot the SoC could have, overlay or not — a fresh Zero 3 shows `ttyS0` through `ttyS5` before you configure anything. Open one with no hardware behind it and you get `termios.error: (5, 'Input/output error')`.
 
 The real test is `/proc/tty/driver/serial`. A working port reports a UART type and an mmio address; a phantom reports `uart:unknown`:
 
@@ -213,7 +213,7 @@ Two things can go wrong even when the overlay loads:
 - **The node may not be `ttyS5`.** Numbering follows device-tree aliases, and on some builds UART5 surfaces as `/dev/ttyS1`. Whatever appears is what goes in `DFPLAYER_PORT`; nothing in the code hardcodes `ttyS5`.
 - **The port can exist and still be dead.** If `dmesg` shows `sun50i-h616-pinctrl ...: request() failed for pin 226`, another peripheral already owns the pins. Pin 226 is `PH2` — the TX pin this project uses. Disable whatever claims it, or fall back to Option A.
 
-**✅ Checkpoint:** `ls /dev/ttyS* /dev/ttyUSB*` shows at least one port, and `dmesg` has no `request() failed` lines for it.
+**Checkpoint:** `ls /dev/ttyS* /dev/ttyUSB*` shows at least one port, and `dmesg` has no `request() failed` lines for it.
 
 ### Groups and housekeeping
 
@@ -229,7 +229,7 @@ Set timezone and locale in `orangepi-config` (**Personal → Timezone / Locale**
 sudo apt update && sudo apt upgrade -y
 ```
 
-**✅ Checkpoint:** `id` lists dialout, audio and gpio.
+**Checkpoint:** `id` lists dialout, audio and gpio.
 
 ### Plug in the microphone
 
@@ -259,7 +259,7 @@ print('SILENT — check the mic' if peak<500 else 'CLIPPING — lower the gain' 
 
 Speak normally at about the distance a toddler would sit. Peak in the 20–80% range is healthy. Adjust capture gain with `alsamixer -c 1` (F4 for capture view) if needed.
 
-**✅ Checkpoint:** recording produces a non-silent, non-clipping waveform.
+**Checkpoint:** recording produces a non-silent, non-clipping waveform.
 
 ---
 
@@ -319,7 +319,7 @@ assign
 exit
 ```
 
-> ⚠️ `list disk` shows every disk in the machine. Identify the card by **size** and double-check before `select`. `clean` on the wrong disk wipes your laptop.
+> `list disk` shows every disk in the machine. Identify the card by **size** and double-check before `select`. `clean` on the wrong disk wipes your laptop.
 
 `clean` writes a fresh MBR; `create partition primary` + `format fs=fat32` gives the DFPlayer exactly what it expects. Then copy the two folders (assume the card came up as `E:`):
 
@@ -353,7 +353,7 @@ diskutil eraseDisk FAT32 BANK MBRFormat /dev/diskN
 cp -R assets/bank/01 assets/bank/02 /Volumes/BANK/
 ```
 
-**Stripping AppleDouble metadata is not optional on macOS.** Finder writes `._` sidecar files and `.DS_Store`, and the DFPlayer counts them as tracks:
+Strip the AppleDouble metadata. Finder writes `._` sidecar files and `.DS_Store`. They do not shift anything, since tracks are addressed by filename, but `verify_bank.py` expects a clean card:
 
 ```bash
 dot_clean /Volumes/BANK
@@ -364,7 +364,7 @@ diskutil eject /Volumes/BANK
 ```
 </details>
 
-**✅ Checkpoint:** `verify_bank.py --card` reports all sections passing.
+**Checkpoint:** `verify_bank.py --card` reports all sections passing.
 
 ---
 
@@ -390,7 +390,7 @@ You should hear an Indonesian phrase.
 
 > Default power-on volume is around 20/30 and can be startling. Keep your hand near the supply the first time.
 
-**✅ Checkpoint:** touching IO_2 to GND plays audible, clean speech.
+**Checkpoint:** touching IO_2 to GND plays audible, clean speech.
 
 **If nothing plays:** re-check the card is FAT32/MBR with a `01` folder; confirm the speaker is on pins 6 and 8 (not 9/10, which are GND); measure 5V actually present at DFPlayer pin 1 under load.
 
@@ -441,7 +441,7 @@ Four rules, either way:
 
 Before applying power, check continuity with a multimeter: the two grounds should read near zero ohms; TX ↔ DFPlayer pin 2 should read ~1kΩ.
 
-**✅ Checkpoint:** continuity checks pass, no shorts between 5V and GND, board powers up and SSH still works.
+**Checkpoint:** continuity checks pass, no shorts between 5V and GND, board powers up and SSH still works.
 
 ---
 
@@ -479,7 +479,7 @@ If the scripts aren't executable (Windows doesn't carry the executable bit), run
 
 The clone deliberately does **not** include the rendered MP3s — they're gitignored, because they belong on the DFPlayer's card, not the Pi. What it does include is `assets/bank/manifest.json`, the index the device validates against at boot. If the manifest and `templates.py` ever disagree, the device refuses to start rather than playing the wrong phrase for a child's sound.
 
-`install.sh` stages both models for you, into the same `HF_HOME` the service reads. Do it while the cable is still plugged in — `HF_HUB_OFFLINE=1` means Whisper will not fetch anything later.
+`install.sh` stages both models for you, where `/etc/speechllm/device.env` says the service will look. Do it while the cable is still plugged in — `HF_HUB_OFFLINE=1` means Whisper will not fetch anything later. If you change `STT_MODEL_SIZE`, run `install.sh` again with a network connection.
 
 ### Check everything at once
 
@@ -505,11 +505,11 @@ scp -r . orangepi@192.168.137.x:~/Speech-Delay-Doll-LLM
 cd ~/Speech-Delay-Doll-LLM && git pull && sudo ./deploy/orangepi/install.sh
 ```
 
-`install.sh` is safe to re-run: it rebuilds the virtualenv from scratch (`venv --clear`) so a half-finished earlier install can't linger, while preserving your `/etc/speechllm/device.env` so on-device tuning survives.
+`install.sh` is safe to re-run: it rebuilds the virtualenv from scratch (`venv --clear`) so a half-finished earlier install can't linger, while keeping the downloaded models, `/etc/asound.conf` and your `/etc/speechllm/device.env`, so on-device tuning survives. It lists any new settings your `device.env` lacks, and restarts the service if it was running.
 
 > If you changed `routing/templates.py`, you must also **re-render the bank and re-burn the DFPlayer card** (Phase 4). Pulling new code alone leaves the card stale and the device will refuse to start.
 
-**✅ Checkpoint:** `install.sh` finishes without errors and `doctor.sh` reports no failures.
+**Checkpoint:** `install.sh` finishes without errors and `doctor.sh` reports no failures.
 
 ---
 
@@ -532,10 +532,10 @@ sudo -u speechllm .venv/bin/python tools/bench_device.py --record 10 --wav-dir /
 sudo -u speechllm .venv/bin/python tools/bench_device.py --wav-dir /tmp/clips
 ```
 
-Once it passes, freeze the dependency set that worked — the whole set, not just the direct packages:
+`requirements-device.txt` was resolved for this board but not yet confirmed on it. Once the benchmark passes, compare what is really installed with it:
 
 ```bash
-/opt/speechllm/.venv/bin/pip freeze > ~/Speech-Delay-Doll-LLM/deploy/orangepi/requirements-device.txt
+/opt/speechllm/.venv/bin/pip freeze --exclude-editable
 ```
 
 ### M3 — DFPlayer over serial
@@ -555,7 +555,7 @@ sudo -u speechllm /opt/speechllm/.venv/bin/python -m speechllm_device --list-dev
 
 Put the matching substring into `AUDIO_INPUT_DEVICE` in `/etc/speechllm/device.env`. If your mic won't open at 16 kHz, leave `AUDIO_CAPTURE_RATE=48000` set — the code resamples.
 
-### M5 — Full loop, offline
+### M5 — Full loop
 
 Dry run first (no audio output, logs only) to confirm the listen/segment/recognize path:
 
@@ -563,15 +563,15 @@ Dry run first (no audio output, logs only) to confirm the listen/segment/recogni
 sudo -u speechllm /opt/speechllm/.venv/bin/python -m speechllm_device --dry-run --verbose
 ```
 
-Say "ma" and watch for `🎤 utterance` → `📝 'ma'` → `🔊 [template track ...]`.
+Say "ma" and watch for `Utterance ...ms` → `Heard MA` → `say [template track ...]`.
 
-Then the real thing. **Unplug the Ethernet cable** to prove offline operation:
+Then the real thing:
 
 ```bash
 sudo -u speechllm /opt/speechllm/.venv/bin/python -m speechllm_device --verbose
 ```
 
-Say "ma" → you should hear a Mama phrase within about three seconds. If it hangs at startup instead, the Whisper weights aren't staged where the service can read them — `doctor.sh` checks exactly that.
+Say "ma" → you should hear a Mama phrase within about three seconds. If it exits with "Could not load the models" instead, the weights aren't where the service can read them — `doctor.sh` checks exactly that.
 
 **The test that matters most:** say ten things in a row. If the device ever responds to *itself* — a reply immediately triggering another reply with no one speaking — the microphone is re-opening too early. Raise `SPEAK_COOLDOWN_MS` to 500. (If you added the optional BUSY jumper, also check `DFPLAYER_BUSY_WIRED=1` and `DFPLAYER_BUSY_GPIO=256`.)
 
@@ -584,10 +584,14 @@ sudo systemctl start speechllm && journalctl -u speechllm -f
 Reboot and confirm it comes back on its own, then soak it for 30 minutes:
 
 ```bash
-tail -f /var/log/speechllm/interactions.jsonl
+sudo tail -F /var/log/speechllm/interactions.jsonl
 ```
 
-**✅ Checkpoint:** survives a reboot, responds correctly, never triggers itself.
+That file holds transcripts of what the device heard. [README.md](README.md#what-the-device-records) says exactly what is in it, and how to turn it off or delete it.
+
+Finally, unplug the Ethernet cable and say "ma" again to prove that it works offline. This also ends an SSH session that uses the cable; the service keeps running.
+
+**Checkpoint:** survives a reboot, works with the cable out, never triggers itself.
 
 ---
 
@@ -603,16 +607,21 @@ Edit `/etc/speechllm/device.env`, then `sudo systemctl restart speechllm`.
 | Misses quiet sounds | `VAD_THRESHOLD` | lower to 0.35–0.4 |
 | Too loud / too quiet | `DFPLAYER_VOLUME` | 0–30, default 22 |
 | Responds to its own voice | `SPEAK_COOLDOWN_MS` | raise to 500 |
+| Keeps prompting at a TV or other adults | `NOISE_PROMPT_LIMIT` | lower to 2–3 |
+| Goes silent while a child is making unclear sounds | `NOISE_PROMPT_LIMIT` | raise, or 0 to always answer |
 
 Review real sessions to guide this:
 
 ```bash
-python3 -c "
+sudo python3 - <<'EOF'
 import json
-for line in open('/var/log/speechllm/interactions.jsonl'):
-    r=json.loads(line)
-    print(f\"{r['ts'][11:19]}  {r['utterance_ms']:>5}ms  {r['transcript']!r:12} -> {r['phoneme']:6}  {r['total_ms']:>5}ms\")
-"
+for line in open("/var/log/speechllm/interactions.jsonl"):
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue  # cut short by a power loss
+    print(r["ts"][11:19], f"{r['utterance_ms']:>5}ms", repr(r["transcript"]), "->", r["phoneme"])
+EOF
 ```
 
 ---
@@ -632,11 +641,11 @@ Start with `sudo /opt/speechllm/deploy/orangepi/doctor.sh` — it covers most of
 | `ImportError: cannot import name 'Editops'` | A damaged package survived in the venv. Re-run `install.sh`; it now rebuilds with `venv --clear` |
 | `module 'yaml' has no attribute 'dump'` | Same cause as above |
 | DFPlayer silent | Speaker not on SPK_1 (6) / SPK_2 (8), a speaker terminal tied to GND, or volume 0 |
-| Wrong phrase every time | Stray metadata files on the card shifting indexes |
+| Wrong phrase every time | The card was written from a different render — copy it again, then `verify_bank.py --card` |
 | Error 0x06 "track not found" | File missing, or queried before the card mounted (~2 s) |
-| Module resets mid-phrase | Power brownout — separate supply, add the bulk capacitor |
+| Module resets mid-phrase | Power brownout — lower `DFPLAYER_VOLUME`, use a powerbank rated for 3A |
 | Device talks to itself | Mic re-opens too early — raise `SPEAK_COOLDOWN_MS`; with the optional BUSY jumper, check `DFPLAYER_BUSY_WIRED=1` |
-| Whisper hangs at startup | Models staged under the wrong `HF_HOME` while `HF_HUB_OFFLINE=1` |
+| Service stopped, exit status 2 | Models missing or bank mismatch; the journal says which |
 | Refuses to start, bank mismatch | `templates.py` changed since the card was burned — re-render, re-copy |
 | Random filesystem corruption | Cheap SD card, or the Pi is being browned out by playback |
 

@@ -10,7 +10,7 @@ requires-python = ">=3.10"
 # Deliberately empty. Everything here is stdlib, so this package cannot fail to
 # build on a device with no compiler and no network. Keep it that way: the last
 # dependency (python-Levenshtein) pulled in a rapidfuzz C extension that broke
-# an Orange Pi install, and it was replaced by 20 lines in detection/phonemes.py.
+# an Orange Pi install, and it has since been removed.
 dependencies = []
 
 [tool.setuptools.packages.find]

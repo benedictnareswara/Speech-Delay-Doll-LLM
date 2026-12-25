@@ -1,82 +1,129 @@
-# SpeechLLM — Terapi Wicara AI 🇮🇩
+# SpeechLLM: an offline speech-practice doll for Indonesian toddlers
 
-AI-powered speech therapy assistant for Indonesian children aged 18–36 months, built to run **offline** on an Orange Pi Zero 3.
+A toddler says "ma". The doll answers "Mama! Iya Mama di sini sayang!"
 
-A toddler babbles into a USB microphone. The device recognizes the sound, maps it to a canonical phoneme, and plays back an encouraging Indonesian phrase built on **Expansion** and **Modeling** speech-therapy techniques — with no internet connection and no API key.
+SpeechLLM listens for early sounds from Indonesian children aged 18 to 36 months, works out which of 20 sounds it heard, and answers with one of 105 recorded phrases. It runs on an Orange Pi Zero 3 with no internet connection, account or API key.
+
+It is a prototype. It has not been tested with children or reviewed by a speech therapist, and it is not a medical device.
+
+## Try it
+
+No doll needed, only Python 3.10 or newer:
+
+```bash
+git clone https://github.com/benedictnareswara/Speech-Delay-Doll-LLM.git
+cd Speech-Delay-Doll-LLM
+python3 tools/demo.py ma susu lalala
+```
+
+```
+heard      'ma'
+label      MA
+technique  modeling
+phrase     Makan! Yuk makan, enak!
+track      01/047.mp3
+```
+
+To run a recording through the real listening pipeline:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+python setup_models.py              # once: downloads the voice detector and Whisper tiny
+python tools/demo.py --wav clip.wav
+```
 
 ## How it works
 
 ```
-🎤 USB mic → [Silero VAD] → [Segmenter] → [Whisper tiny] → [Phoneme Extractor]
-                                                                    │
-                                                          [Semantic Router]
-                                                                    │
-                                                          [Phrase Bank lookup]
-                                                                    │
-                                       🔊 Speaker ← [DFPlayer Mini: play track 47]
+microphone → voice detection → recognizer → label → phrase → DFPlayer plays track 047
+             (Silero VAD)      (Whisper)     MA      MA[1]
 ```
 
-The key design decision: **the DFPlayer Mini plays numbered MP3s from its own SD card and cannot speak text generated at runtime.** So all 105 therapy phrases are rendered to audio once, on a laptop, using a high-quality Indonesian voice, and burned to that card. At runtime the Pi only decides *which track to play*.
+The speaker module, a DFPlayer Mini, plays numbered MP3 files from its own SD card and cannot say anything else. So every phrase is rendered once on a laptop, and at runtime the board only chooses a track number. That is why the doll needs no network, and why it can never say something nobody wrote down.
 
-That inversion is what makes the device work with zero network:
+Three details do most of the work of making this usable:
 
-| | |
+- **It must not hear itself.** The speaker sits next to the microphone. The microphone stays closed until each phrase has finished and the room has gone quiet, for the greeting and the error sound as well.
+- **Short sounds must survive.** The voice detector needs a few frames to be sure, by which time the consonant that separates "ma" from "a" is over. The segmenter keeps the audio from just before the trigger and puts it back.
+- **Code and recordings must agree.** Track numbers are derived from the phrase table. The device refuses to start if the table and the manifest of the rendered bank differ, and `tools/verify_bank.py --card` checks the SD card itself.
+
+## Recognition
+
+This is the hard part. Whisper is trained to write sentences, and toddlers at this stage do not speak in sentences: given a lone "pa", Whisper tiny often writes "Bye!".
+
+There are two recognizers, chosen with `RECOGNIZER`:
+
+- `whisper` (default) transcribes, then matches the text to a label.
+- `sounds` runs only Whisper's encoder and feeds it to an 80 KB linear classifier for the 20 sounds, plus "none of these".
+
+| | Right | Wrong | No answer | Vowels and syllables right | Other words answered by mistake | Adult sentences answered by mistake |
+|---|---|---|---|---|---|---|
+| First version of this repo | 21% | 25% | 54% | 15% | 20% | 33% |
+| `whisper` | 21% | 20% | 59% | 15% | 7% | 1% |
+| `sounds` | 47% | 10% | 43% | 36% | 18% | 0% |
+
+The first three columns cover 480 clips of the 20 sounds. The mistakes were counted on 147 clips of other words and 70 of adult sentences. The clips go straight to the recognizer, so sounds that the voice detector misses are not counted: it misses more of the high-pitched ones.
+
+**These are synthetic adult voices, not children.** The clips come from 20 text-to-speech voices, some raised in pitch, some with added room noise. `sounds` was scored on each voice by a classifier that had never heard that voice, its close relatives, or the same words to ignore. Real toddlers will be harder. `sounds` stays optional until someone has tried it on recordings of real children. To do that, sort 16 kHz mono WAV files into folders by label and run:
+
+```bash
+python tools/eval_recognition.py run recordings/                     # recordings/MA/child01/03.wav
+RECOGNIZER=sounds python tools/eval_recognition.py run recordings/
+```
+
+`tools/eval_recognition.py --help` explains how to generate the synthetic clips. To train on recordings as well, copy them in among those clips, one group per child, and run `tools/train_sounds.py` on the folder.
+
+## How it responds
+
+| Technique | Child | Doll |
+|---|---|---|
+| Expansion: build the sound or word into something longer | "susu" | "Susu enak! Yuk minum susu!" |
+| Modeling: say a clear example word | "ma" | "Mama! Iya Mama di sini sayang!" |
+| Melodic response: welcome babble, offer a real word | "lalala" | "Wah suara bagus! Coba bilang Mama!" |
+
+Phrases have at most 10 words, which the tests enforce. The same phrase is never played twice in a row for the same sound. After several unrecognized noises in a row, such as a television, the doll goes quiet until it recognizes something again or the room settles.
+
+## Privacy
+
+Audio is never saved. The doll does keep a local log of what it recognized and how it answered, so that an adult can follow progress. The [deployment guide](deploy/orangepi/README.md#what-the-device-records) lists every field and shows how to turn the log off or delete it. The service has no network access.
+
+## Hardware
+
+| Part | Notes |
 |---|---|
-| Runtime API keys | **none** |
-| Runtime internet | **none** |
-| Time to speak | ~100 ms after the decision |
-| Voice quality | cloud TTS, rendered offline |
-| Phrase safety | every line human-reviewed before rendering |
+| Orange Pi Zero 3 | Allwinner H618, quad Cortex-A53 |
+| USB microphone | Any UAC capsule |
+| DFPlayer Mini + microSD | FAT32, ≤32 GB, separate from the OS card |
+| Speaker 4Ω 3W | Driven directly from DFPlayer SPK_1 (6) / SPK_2 (8) |
+| 1kΩ resistor | Series on the Pi TX → DFPlayer RX line |
+| Powerbank, 5V 3A, 10,000 mAh | Feeds the Pi's USB-C; the DFPlayer takes 5V from header pin 2 |
 
-There is no cloud code in the shipped system at all — no LLM client, no HTTP server, no key handling. The response path is a lookup.
+The [setup guide](deploy/orangepi/SETUP.md) goes from a blank SD card to a running doll, with a check after every stage. The [hardware reference](deploy/orangepi/README.md) has the wiring, power notes and troubleshooting.
 
-## Layout
-
-```
-packages/speechllm-core/     pure logic: detection, routing, bank numbering — zero dependencies
-packages/speechllm-device/   Orange Pi app: capture, VAD, STT, pipeline, hardware, sinks
-tools/                       build-time: render_bank, verify_bank, bench_device
-deploy/orangepi/             install.sh, doctor.sh, systemd unit, wiring guide
-assets/bank/manifest.json    committed index of what is on the SD card
-```
-
-`core` has no hardware or I/O imports **and no third-party dependencies**, so the whole routing pipeline is testable on a laptop with no board attached — and cannot fail to build on a device with no compiler.
-
-## Quick start (laptop)
-
-Requires Python 3.10+.
+## Installing on the board
 
 ```bash
-python3.12 -m venv .venv && source .venv/bin/activate
-pip install -e packages/speechllm-core && pip install pytest ruff
-pytest tests/ -q
+git clone https://github.com/benedictnareswara/Speech-Delay-Doll-LLM.git ~/Speech-Delay-Doll-LLM
+cd ~/Speech-Delay-Doll-LLM
+sudo ./deploy/orangepi/install.sh
+sudo ./deploy/orangepi/doctor.sh     # checks the whole install and names the fix for each failure
 ```
 
-Try the routing logic directly:
+Measure the board with `tools/bench_device.py` before tuning anything: recognition is the slowest step.
 
-```bash
-python -c "
-from speechllm_core.detection.phonemes import extract_phoneme
-from speechllm_core.routing.router import SemanticRouter
-r = SemanticRouter().route(extract_phoneme('ma', 0.9))
-print(r.text, '→ bank', r.bank_phoneme, r.bank_variant)
-"
-```
+## Recording the phrases
 
-`bank_phoneme` + `bank_variant` are what the device turns into an SD-card track number.
-
-## Building the phrase bank
-
-Run on your laptop; this is the only step that uses a text-to-speech service.
+This runs on a laptop and is the only step that uses a text-to-speech service. It needs ffmpeg.
 
 ```bash
 pip install -r tools/requirements-tools.txt
-python tools/render_bank.py                # gTTS (free, no key)
-python tools/render_bank.py --voice google-cloud   # better id-ID voices
+python tools/render_bank.py                        # gTTS, free, no key
+python tools/render_bank.py --voice google-cloud   # or a Google Cloud voice
 python tools/verify_bank.py
 ```
 
-Then copy to the DFPlayer's card — FAT32 with an **MBR** partition table, ≤32 GB, laid out as `01/001.mp3 … 01/105.mp3` and `02/001.mp3 … 02/003.mp3`. Full per-OS instructions are in [SETUP.md Phase 4](deploy/orangepi/SETUP.md); the short version:
+Only changed phrases are rendered again. Then copy to the DFPlayer's card — FAT32 with an **MBR** partition table, ≤32 GB, laid out as `01/001.mp3 … 01/105.mp3` and `02/001.mp3 … 02/003.mp3`. The [setup guide](deploy/orangepi/SETUP.md) has the full steps (Phase 4). In short:
 
 ```powershell
 # Windows: diskpart → clean → create partition primary → format fs=fat32
@@ -92,73 +139,17 @@ dot_clean /Volumes/BANK && find /Volumes/BANK -name '._*' -delete
 python tools/verify_bank.py --card /Volumes/BANK
 ```
 
-Only changed phrases are re-synthesized, so editing one template costs one API call rather than 105.
+## Layout
 
-## Hardware
-
-| Part | Notes |
-|---|---|
-| Orange Pi Zero 3 | Allwinner H618, quad Cortex-A53 |
-| USB microphone | Any UAC capsule |
-| DFPlayer Mini + microSD | FAT32, ≤32 GB, separate from the OS card |
-| Speaker 4Ω 3W | Driven directly from DFPlayer SPK_1 (6) / SPK_2 (8) |
-| 1kΩ resistor | Series on the Pi TX → DFPlayer RX line |
-| Powerbank, 5V 3A, 10,000 mAh | Feeds the Pi's USB-C; the DFPlayer takes 5V from header pin 2 |
-
-**First-time setup:** [deploy/orangepi/SETUP.md](deploy/orangepi/SETUP.md) walks you from flashing the SD card to a running service, with a checkpoint at every stage.
-
-**Hardware reference:** [deploy/orangepi/README.md](deploy/orangepi/README.md) has the full wiring diagram, GPIO numbering, power warnings and troubleshooting table.
-
-## Deploying
-
-Full walkthrough in [deploy/orangepi/SETUP.md](deploy/orangepi/SETUP.md). On the Pi:
-
-```bash
-git clone https://github.com/benedictnareswara/Speech-Delay-Doll-LLM.git ~/Speech-Delay-Doll-LLM
+```
+packages/speechllm-core/     labels, routing, phrase bank; no dependencies, no hardware
+packages/speechllm-device/   microphone, voice detection, recognizers, main loop, speaker
+tools/                       demo, evaluation, training, phrase rendering, benchmark
+deploy/orangepi/             installer, health check, service, wiring and setup guides
+assets/bank/manifest.json    which phrase is on which track
 ```
 
-```bash
-cd ~/Speech-Delay-Doll-LLM && sudo ./deploy/orangepi/install.sh
-```
-
-Then check the whole install at once — it names the fix for anything that fails:
-
-```bash
-sudo ./deploy/orangepi/doctor.sh
-```
-
-Then work the milestones in order — **benchmark first**, since Whisper is the entire latency budget on an A53:
-
-```bash
-python tools/bench_device.py                                      # M0
-python -m speechllm_device.hardware.dfplayer --folder 1 --track 1 # M3
-python -m speechllm_device --list-devices                         # M4
-python -m speechllm_device --verbose                              # M5, network unplugged
-sudo systemctl start speechllm                                    # M6
-```
-
-## Speech therapy techniques
-
-**Expansion (Ekspansi)** — take the child's sound, expand it into a real word, praise:
-> Child: "a" → "Ayah! Wah pintar, coba bilang Ayah!"
-
-**Modeling (Pemodelan)** — provide the correct pronunciation with an enthusiastic tone:
-> Child: "ma" → "Mama! Iya Mama di sini, pintar sekali!"
-
-**Melodic Jargon Response** — redirect unintelligible babbling toward real words:
-> Child: "lalala" → "Wah suara bagus! Coba bilang Mama!"
-
-Every response is capped at 10 words, enforced across the whole template table by the test suite.
-
-## Adding a phoneme
-
-Three tables must change in lockstep, or the new sound silently degrades to the generic NOISE pool:
-
-1. `PHONEME_MAP` in `core/detection/phonemes.py`
-2. `INTENT_REGISTRY` in `core/routing/intents.py`
-3. `TEMPLATES` in `core/routing/templates.py`
-
-Then re-render the bank and re-burn the card — the device refuses to start if the card and the code disagree. `tests/test_bank.py` and `tools/verify_bank.py` enforce all of this.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers the tests and how to add a sound or a phrase.
 
 ## License
 

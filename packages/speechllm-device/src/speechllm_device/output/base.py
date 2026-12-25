@@ -32,8 +32,13 @@ class AudioSink(Protocol):
         """Play a response, blocking until done. Returns seconds spent."""
         ...
 
-    def play_ui(self, sound: UiSound) -> None:
-        """Play a short feedback tone. Should not block on completion."""
+    def play_ui(self, sound: UiSound, *, wait: bool = False) -> None:
+        """Play a feedback sound.
+
+        Returns at once by default, for the chime that covers transcription. With
+        `wait`, blocks until it has finished, like speak(). Callers must wait
+        whenever they are about to listen again.
+        """
         ...
 
     def close(self) -> None: ...

@@ -33,7 +33,7 @@ class NullSink:
                 track = f"01/{track_for(response.bank_phoneme, response.bank_variant):03d}"
             except (KeyError, IndexError):
                 track = "unmapped"
-        logger.info("🔊 [%s track %s] %s", response.source, track, response.text)
+        logger.info("say [%s track %s] %s", response.source, track, response.text)
 
         if self._simulate:
             # ~150 wpm child-directed speech, floored so short phrases still register.
@@ -41,8 +41,8 @@ class NullSink:
             time.sleep(max(0.8, words / 2.5))
         return time.monotonic() - start
 
-    def play_ui(self, sound: UiSound) -> None:
-        logger.info("🔔 ui: %s", sound.name.lower())
+    def play_ui(self, sound: UiSound, *, wait: bool = False) -> None:
+        logger.info("ui: %s", sound.name.lower())
 
     def close(self) -> None:
         pass

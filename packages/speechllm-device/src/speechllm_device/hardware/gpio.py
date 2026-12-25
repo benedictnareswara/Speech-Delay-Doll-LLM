@@ -7,10 +7,8 @@ header.
 
 OPTIONAL. The reference build does not wire BUSY (DFPLAYER_BUSY_WIRED=0); the
 mock backend is then forced and playback is timed from manifest durations.
-When it IS wired, it is the ground truth for "the device is currently speaking", and the
-pipeline uses it to keep the microphone gated. Without it the speaker — inches
-from the mic — gets transcribed as if it were the child, and the device talks
-to itself in a loop.
+When it is wired, the pipeline keeps the microphone gated on the real playback
+state instead.
 
 GPIO numbering on the Allwinner BSP kernel is `bank_index * 32 + pin`, with
 banks A=0 … I=8. PI0 is therefore 8*32 + 0 = 256.
@@ -24,6 +22,7 @@ Three backends, tried in order:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Protocol
@@ -36,6 +35,9 @@ SYSFS_ROOT = Path("/sys/class/gpio")
 class BusyPin(Protocol):
     """Reads the DFPlayer BUSY line."""
 
+    # False when there is no line to read and playback must be timed instead.
+    available: bool
+
     def is_busy(self) -> bool:
         """True while audio is playing (pin LOW)."""
         ...
@@ -44,11 +46,7 @@ class BusyPin(Protocol):
 
 
 class MockBusyPin:
-    """Laptop stand-in. Always reports idle.
-
-    Callers must not rely on this to time playback — the null sink and the
-    orchestrator fall back to manifest durations when the pin is mocked.
-    """
+    """Stand-in for a missing BUSY line. Always reports idle."""
 
     available = False
 
@@ -109,9 +107,12 @@ class SysfsBusyPin:
         if not self._path.exists():
             (SYSFS_ROOT / "export").write_text(str(line))
             self._exported_by_us = True
-            # udev needs a moment to create and chown the attribute files.
+            # The kernel creates these files owned by root, and udev hands them to
+            # the gpio group a moment later. Existing is not yet usable.
             for _ in range(50):
-                if (self._path / "value").exists():
+                if os.access(self._path / "direction", os.W_OK) and os.access(
+                    self._path / "value", os.R_OK
+                ):
                     break
                 time.sleep(0.02)
 

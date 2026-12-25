@@ -2,7 +2,8 @@
 DFPlayer Audio Sink
 
 Maps a TherapyResponse to a pre-rendered track on the DFPlayer's SD card and
-plays it, blocking until the BUSY line clears.
+plays it, blocking until it has finished: until the BUSY line clears where that is
+wired, otherwise for the track's length in the manifest.
 
 The mapping is by `(bank_phoneme, bank_variant)` — the router reports exactly
 which template variant it chose — not by matching the response text. Text
@@ -34,6 +35,22 @@ logger = logging.getLogger(__name__)
 BUSY_ASSERT_TIMEOUT_S = 0.6
 BUSY_POLL_INTERVAL_S = 0.02
 
+# BUSY has to stay clear this long to count as finished. A reply can interrupt the
+# thinking chime, and the line may release between the two tracks.
+BUSY_CLEAR_S = 0.2
+
+# Allowance for the gap between the play command and the first sound, added to
+# every timed wait. Not measured on hardware; SPEAK_COOLDOWN_MS is the knob to
+# raise if the device still hears the end of its own phrases.
+START_ALLOWANCE_S = 0.3
+
+# How often a timed wait checks the module for error reports.
+FAULT_POLL_INTERVAL_S = 0.1
+
+# Only used when the manifest has no durations at all. Longer than every phrase in
+# the current bank (4.7 s).
+UNKNOWN_DURATION_S = 5.0
+
 
 class DFPlayerSink:
     """Plays pre-rendered phrases through a DFPlayer Mini."""
@@ -50,6 +67,11 @@ class DFPlayerSink:
         self._manifest = manifest
         self._busy = busy_pin
         self._timeout = playback_timeout_s
+        # Stands in for a track whose length was never measured. Reopening the
+        # microphone late costs a pause; reopening it early makes the device
+        # answer itself.
+        longest_ms = max((t.duration_ms for t in manifest.tracks), default=0)
+        self._unknown_s = longest_ms / 1000.0 or UNKNOWN_DURATION_S
 
     # ── Playback ─────────────────────────────────────────────
 
@@ -66,67 +88,73 @@ class DFPlayerSink:
 
         start = time.monotonic()
         logger.info(
-            "🔊 %02d/%03d  [%s] %s",
+            "say %02d/%03d [%s] %s",
             BANK_FOLDER, track, response.phoneme, response.text,
         )
         self._player.play(BANK_FOLDER, track)
-        self._wait_for_playback(expected_ms=self._expected_duration_ms(response))
+        self._wait_for_playback(self._expected_duration_ms(response))
         return time.monotonic() - start
 
-    def play_ui(self, sound: UiSound) -> None:
-        track = self._manifest.ui_tracks.get(sound.name.lower(), int(sound))
-        logger.debug("🔔 ui %s → %02d/%03d", sound.name.lower(), UI_FOLDER, track)
+    def play_ui(self, sound: UiSound, *, wait: bool = False) -> None:
+        name = sound.name.lower()
+        track = self._manifest.ui_tracks.get(name, int(sound))
+        logger.debug("ui %s: %02d/%03d", name, UI_FOLDER, track)
         self._player.play(UI_FOLDER, track)
-        # Deliberately not waited on: the thinking chime must overlap with
-        # transcription, which is the whole point of playing it.
+        # Without `wait` the sound may still be playing when the reply is ready.
+        # That is fine: the module drops the current track for the new one, and
+        # cutting off a hum beats delaying the answer.
+        if wait:
+            self._wait_for_playback(self._manifest.ui_durations_ms.get(name, 0))
 
     def close(self) -> None:
         self._player.close()
         self._busy.close()
 
-    # ── BUSY handling ────────────────────────────────────────
+    # ── Waiting for playback ─────────────────────────────────
 
-    def _expected_duration_ms(self, response: TherapyResponse) -> int | None:
-        if response.bank_phoneme is None or response.bank_variant is None:
-            return None
+    def _expected_duration_ms(self, response: TherapyResponse) -> int:
         for t in self._manifest.tracks:
             if t.phoneme == response.bank_phoneme and t.variant == response.bank_variant:
                 return t.duration_ms
-        return None
+        return 0
 
-    def _wait_for_playback(self, expected_ms: int | None) -> None:
-        """Block until BUSY clears, or fall back to the manifest duration."""
-        # 0. No BUSY wire: there is nothing to poll, so time playback from the
-        #    manifest directly rather than first burning BUSY_ASSERT_TIMEOUT_S.
-        if not getattr(self._busy, "available", True):
-            time.sleep((expected_ms or 2000) / 1000.0)
+    def _wait_for_playback(self, expected_ms: int) -> None:
+        """Block until the track is over. `expected_ms` of 0 means unknown."""
+        expected_s = expected_ms / 1000.0 if expected_ms > 0 else self._unknown_s
+
+        # No BUSY wire: time it rather than first burning BUSY_ASSERT_TIMEOUT_S.
+        if not self._busy.available:
+            self._wait_timed(expected_s)
             return
 
         # 1. Wait for BUSY to assert, confirming the track actually started.
         deadline = time.monotonic() + BUSY_ASSERT_TIMEOUT_S
-        started = False
-        while time.monotonic() < deadline:
-            if self._busy.is_busy():
-                started = True
-                break
+        while not self._busy.is_busy():
+            if time.monotonic() >= deadline:
+                # Miswired pin or missing track. Keep the mic gated for the
+                # phrase's length in case it is playing after all.
+                logger.debug("BUSY never asserted; timing %.2fs from the manifest", expected_s)
+                self._wait_timed(expected_s)
+                return
             time.sleep(BUSY_POLL_INTERVAL_S)
 
-        if not started:
-            # Either the pin is mocked/miswired, or the track is missing from
-            # the card. Sleep the known duration so the mic stays gated either
-            # way — a wrong gate is worse than a slightly long one.
-            fallback_s = (expected_ms or 2000) / 1000.0
-            logger.debug("BUSY never asserted; sleeping %.2fs from manifest", fallback_s)
-            time.sleep(fallback_s)
-            return
-
-        # 2. Wait for it to clear.
-        deadline = time.monotonic() + self._timeout
-        while self._busy.is_busy():
-            if time.monotonic() > deadline:
+        # 2. Wait for it to clear, and stay clear.
+        started = last_busy = time.monotonic()
+        while (now := time.monotonic()) - last_busy < BUSY_CLEAR_S:
+            if now - started > self._timeout:
                 logger.warning(
                     "BUSY still asserted after %.0fs — module may have hung; continuing",
                     self._timeout,
                 )
-                return
+                break
             time.sleep(BUSY_POLL_INTERVAL_S)
+            if self._busy.is_busy():
+                last_busy = time.monotonic()
+        self._player.poll()
+
+    def _wait_timed(self, seconds: float) -> None:
+        """Wait out a track's length, logging anything the module reports meanwhile."""
+        deadline = time.monotonic() + seconds + START_ALLOWANCE_S
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(remaining, FAULT_POLL_INTERVAL_S))
+            self._player.poll()

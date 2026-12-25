@@ -7,6 +7,8 @@ or no templates degrades silently to the NOISE pool, so a child gets a generic
 prompt instead of a response to the sound they actually made.
 """
 
+import dataclasses
+
 import pytest
 from speechllm_core.bank.manifest import BankManifest, BankMismatchError, Track
 from speechllm_core.bank.numbering import (
@@ -161,6 +163,25 @@ class TestManifest:
         assert reloaded.tracks == original.tracks
         assert reloaded.ui_tracks == original.ui_tracks
         assert reloaded.validate_against_templates() == []
+
+    def test_renumbered_track_is_detected(self):
+        manifest = self._manifest_from_templates()
+        first, second, *rest = manifest.tracks
+        swapped = [
+            dataclasses.replace(first, track=second.track),
+            dataclasses.replace(second, track=first.track),
+        ]
+        problems = dataclasses.replace(
+            manifest, tracks=swapped + rest
+        ).validate_against_templates()
+        assert len(problems) == 2 and all("track number drift" in p for p in problems)
+
+    @pytest.mark.parametrize("text", ["", "[]", '{"version": 1}', '{"version": 1, "tracks": [{}]}'])
+    def test_damaged_file_is_reported_as_a_mismatch(self, tmp_path, text):
+        path = tmp_path / "manifest.json"
+        path.write_text(text)
+        with pytest.raises(BankMismatchError):
+            BankManifest.load(path)
 
     def test_version_mismatch_is_rejected(self, tmp_path):
         path = tmp_path / "manifest.json"

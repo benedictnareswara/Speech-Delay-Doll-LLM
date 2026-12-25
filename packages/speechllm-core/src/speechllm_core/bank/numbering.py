@@ -37,7 +37,7 @@ MAX_TRACKS_PER_FOLDER = 255
 
 
 class UiSound(IntEnum):
-    """Non-speech feedback tones, in folder /02."""
+    """Feedback sounds, in folder /02. tools/render_bank.py sets what they are."""
 
     READY = 1     # played once at boot, after models finish loading
     THINKING = 2  # played the instant an utterance ends, to cover STT latency
