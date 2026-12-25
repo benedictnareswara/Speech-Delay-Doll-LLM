@@ -139,7 +139,7 @@ Plug the USB-TTL adapter into either of the Pi's USB ports:
 ls -l /dev/ttyUSB*
 ```
 
-That's it. No device tree, no reboot, no overlay. Set `DFPLAYER_PORT=/dev/ttyUSB0` in `/etc/speechllm/device.env` after Phase 7, and wire the DFPlayer to the adapter instead of to header pins 8/10 (Phase 6 shows both).
+That's it. No device tree, no reboot, no overlay. Set `DFPLAYER_PORT` in `/etc/speechllm/device.env` after Phase 7. `/dev/ttyUSB0` works, but the number can change when the adapter is replugged; the name that `ls /dev/serial/by-id/` shows does not. Set it to that, and wire the DFPlayer to the adapter instead of to header pins 8/10 (Phase 6 shows both).
 
 The trade-off is one occupied USB port and a slightly less tidy build. For getting a working prototype in front of a child, take it.
 
@@ -555,7 +555,7 @@ sudo -u speechllm /opt/speechllm/.venv/bin/python -m speechllm_device --list-dev
 
 Put the matching substring into `AUDIO_INPUT_DEVICE` in `/etc/speechllm/device.env`. If your mic won't open at 16 kHz, leave `AUDIO_CAPTURE_RATE=48000` set — the code resamples.
 
-### M5 — Full loop, offline
+### M5 — Full loop
 
 Dry run first (no audio output, logs only) to confirm the listen/segment/recognize path:
 
@@ -565,7 +565,7 @@ sudo -u speechllm /opt/speechllm/.venv/bin/python -m speechllm_device --dry-run 
 
 Say "ma" and watch for `Utterance ...ms` → `Heard MA` → `say [template track ...]`.
 
-Then the real thing. **Unplug the Ethernet cable** to prove offline operation:
+Then the real thing:
 
 ```bash
 sudo -u speechllm /opt/speechllm/.venv/bin/python -m speechllm_device --verbose
@@ -589,7 +589,9 @@ sudo tail -F /var/log/speechllm/interactions.jsonl
 
 That file holds transcripts of what the device heard. [README.md](README.md#what-the-device-records) says exactly what is in it, and how to turn it off or delete it.
 
-**Checkpoint:** survives a reboot, responds correctly, never triggers itself.
+Finally, unplug the Ethernet cable and say "ma" again to prove that it works offline. This also ends an SSH session that uses the cable; the service keeps running.
+
+**Checkpoint:** survives a reboot, works with the cable out, never triggers itself.
 
 ---
 
@@ -611,12 +613,15 @@ Edit `/etc/speechllm/device.env`, then `sudo systemctl restart speechllm`.
 Review real sessions to guide this:
 
 ```bash
-sudo python3 -c "
+sudo python3 - <<'EOF'
 import json
-for line in open('/var/log/speechllm/interactions.jsonl'):
-    r=json.loads(line)
-    print(f\"{r['ts'][11:19]}  {r['utterance_ms']:>5}ms  {r['transcript']!r:12} -> {r['phoneme']:6}  {r.get('reply_ms', '-'):>5}ms\")
-"
+for line in open("/var/log/speechllm/interactions.jsonl"):
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue  # cut short by a power loss
+    print(r["ts"][11:19], f"{r['utterance_ms']:>5}ms", repr(r["transcript"]), "->", r["phoneme"])
+EOF
 ```
 
 ---

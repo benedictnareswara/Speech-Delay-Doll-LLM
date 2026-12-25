@@ -60,20 +60,19 @@ There are two recognizers, chosen with `RECOGNIZER`:
 | | Right | Wrong | No answer | Vowels and syllables right | Other words answered by mistake | Adult sentences answered by mistake |
 |---|---|---|---|---|---|---|
 | First version of this repo | 21% | 25% | 54% | 15% | 20% | 33% |
-| `whisper` | 22% | 20% | 58% | 15% | 10% | 3% |
-| `sounds` | 51% | 11% | 38% | 41% | 13% | 0% |
+| `whisper` | 21% | 20% | 59% | 15% | 7% | 1% |
+| `sounds` | 47% | 10% | 43% | 36% | 18% | 0% |
 
-The first three columns cover 480 clips of the 20 sounds. The mistakes were counted on 147 other words and 70 adult sentences.
+The first three columns cover 480 clips of the 20 sounds. The mistakes were counted on 147 clips of other words and 70 of adult sentences. The clips go straight to the recognizer, so sounds that the voice detector misses are not counted: it misses more of the high-pitched ones.
 
-**These are synthetic adult voices, not children.** The clips come from 20 text-to-speech voices, some raised in pitch, some with added room noise. Each voice was scored by a classifier that had never heard it or its close relatives, but real toddlers will be harder. `sounds` stays optional until someone has tried it on recordings of real children. To do that, sort 16 kHz mono WAV files into folders by label and run:
+**These are synthetic adult voices, not children.** The clips come from 20 text-to-speech voices, some raised in pitch, some with added room noise. `sounds` was scored on each voice by a classifier that had never heard that voice, its close relatives, or the same words to ignore. Real toddlers will be harder. `sounds` stays optional until someone has tried it on recordings of real children. To do that, sort 16 kHz mono WAV files into folders by label and run:
 
 ```bash
 python tools/eval_recognition.py run recordings/                     # recordings/MA/child01/03.wav
 RECOGNIZER=sounds python tools/eval_recognition.py run recordings/
-python tools/train_sounds.py recordings/                             # train on them
 ```
 
-`tools/eval_recognition.py --help` explains how to generate the synthetic clips.
+`tools/eval_recognition.py --help` explains how to generate the synthetic clips. To train on recordings as well, copy them in among those clips, one group per child, and run `tools/train_sounds.py` on the folder.
 
 ## How it responds
 
@@ -111,7 +110,7 @@ sudo ./deploy/orangepi/install.sh
 sudo ./deploy/orangepi/doctor.sh     # checks the whole install and names the fix for each failure
 ```
 
-Measure the board with `tools/bench_device.py` before tuning anything: Whisper takes nearly all of the reply time.
+Measure the board with `tools/bench_device.py` before tuning anything: recognition is the slowest step.
 
 ## Recording the phrases
 

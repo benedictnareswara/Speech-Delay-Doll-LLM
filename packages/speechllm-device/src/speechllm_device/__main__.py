@@ -15,7 +15,8 @@ Exit codes, which speechllm.service acts on:
     0  asked to stop (SIGTERM or Ctrl-C)
     1  something failed that a restart may cure: a USB device missing or
        unplugged, or the recognizer failing repeatedly
-    2  a person has to fix it: no models, or a phrase bank that does not match
+    2  a person has to fix it: a bad setting, no models, or a phrase bank that
+       does not match
 """
 
 from __future__ import annotations
@@ -28,14 +29,20 @@ import time
 from types import FrameType
 from typing import NoReturn
 
-from speechllm_core.bank.manifest import BankManifest, BankMismatchError
-from speechllm_core.routing.router import SemanticRouter
-from speechllm_core.settings import settings
-
-logger = logging.getLogger("speechllm")
-
 EXIT_RETRY = 1
 EXIT_NEEDS_FIXING = 2
+
+# Settings are read on import, so a typo in device.env surfaces right here.
+try:
+    from speechllm_core.settings import settings
+except ValueError as e:
+    print(f"Bad setting: {e}. Correct it in /etc/speechllm/device.env.", file=sys.stderr)
+    raise SystemExit(EXIT_NEEDS_FIXING) from None
+
+from speechllm_core.bank.manifest import BankManifest, BankMismatchError  # noqa: E402
+from speechllm_core.routing.router import SemanticRouter  # noqa: E402
+
+logger = logging.getLogger("speechllm")
 
 
 def _configure_logging(verbose: bool) -> None:

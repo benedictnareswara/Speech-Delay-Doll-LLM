@@ -193,11 +193,25 @@ def duration_ms(path: Path) -> int:
     return ms
 
 
+# Slack for ffprobe versions that estimate MP3 length slightly differently.
+DURATION_TOLERANCE_MS = 60
+
+
 # ── Reuse ────────────────────────────────────────────────────
 
 
+def hash_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
 def existing_audio(out_dir: Path) -> dict[str, Path]:
-    """Map each hash in the current manifest to the file that holds its audio."""
+    """Map each hash in the current manifest to the file that holds its audio.
+
+    The MP3s are not in git, so the files here can be older than the manifest
+    that was just pulled. A file is reused only if it is the one the manifest
+    describes. Manifests without audio hashes have only the lengths to go by, and
+    single phrases can share a length, so there all of them have to agree.
+    """
     manifest_path = out_dir / "manifest.json"
     if not manifest_path.exists():
         return {}
@@ -206,7 +220,20 @@ def existing_audio(out_dir: Path) -> dict[str, Path]:
     except Exception as e:  # noqa: BLE001
         print(f"Ignoring unreadable manifest ({e}); rendering everything.")
         return {}
-    return {t.sha256: out_dir / t.filename for t in tracks if (out_dir / t.filename).exists()}
+    present = [(t, out_dir / t.filename) for t in tracks if (out_dir / t.filename).exists()]
+    if any(not t.audio_sha256 for t, _ in present):
+        if all(same_length(path, t.duration_ms) for t, path in present):
+            return {t.sha256: path for t, path in present}
+        print("The audio here is not what the manifest describes; rendering everything.")
+        return {}
+    return {t.sha256: path for t, path in present if hash_file(path) == t.audio_sha256}
+
+
+def same_length(path: Path, expected_ms: int) -> bool:
+    try:
+        return abs(duration_ms(path) - expected_ms) <= DURATION_TOLERANCE_MS
+    except RuntimeError:
+        return False
 
 
 def render(synth: Callable[[str, Path], None], text: str, dest: Path, *, loudnorm: bool) -> None:
@@ -241,6 +268,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-normalize", action="store_true", help="skip loudness normalization")
     parser.add_argument("--dry-run", action="store_true", help="list what would be synthesized")
     args = parser.parse_args(argv)
+
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing:
+        print(f"! {' and '.join(missing)} not found. See tools/requirements-tools.txt.")
+        return 1
 
     synth = SYNTHESIZERS[args.voice]
     loudnorm = not args.no_normalize
@@ -290,11 +322,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {text!r}")
         return 0
 
-    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
-    if missing:
-        print(f"! {' and '.join(missing)} not found. See tools/requirements-tools.txt.")
-        return 1
-
     pending.mkdir(parents=True, exist_ok=True)
     try:
         for n, (staged, text) in enumerate(to_render.items(), start=1):
@@ -333,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             duration_ms=durations[out_dir / entry.filename],
             sha256=digest,
             voice=args.voice,
+            audio_sha256=hash_file(out_dir / entry.filename),
         )
         for entry, digest in zip(entries, digests, strict=True)
     ]

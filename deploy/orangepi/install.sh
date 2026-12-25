@@ -79,12 +79,14 @@ done
 # ── Files ────────────────────────────────────────────────────
 log "Installing to $PREFIX"
 # Replacing the code under a running service leaves it half old and half new.
-WAS_RUNNING=0
-if systemctl is-active --quiet speechllm.service; then
-    WAS_RUNNING=1
-    systemctl stop speechllm.service
-fi
 mkdir -p "$PREFIX/models/hf" "$CONFIG_DIR"
+# A file, not a variable: if this run fails, the next one still knows to start the
+# service again. "activating" is a service waiting to retry, e.g. without its mic.
+RESTART_MARKER="$CONFIG_DIR/.restart-after-install"
+case "$(systemctl is-active speechllm.service 2>/dev/null || true)" in
+    active|activating|reloading) touch "$RESTART_MARKER" ;;
+esac
+systemctl stop speechllm.service 2>/dev/null || true
 # Holds transcripts, so not readable by other users.
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$LOG_DIR"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$LOG_DIR"
@@ -200,9 +202,10 @@ if ! sudo -u "$SERVICE_USER" "$PREFIX/.venv/bin/python" "$PREFIX/tools/verify_ba
     warn "Phrase bank check failed — render it on your laptop and re-sync assets/bank/."
 fi
 
-if [[ $WAS_RUNNING -eq 1 ]]; then
+if [[ -e "$RESTART_MARKER" ]]; then
     log "Restarting the service"
     systemctl start speechllm.service
+    rm -f "$RESTART_MARKER"
 fi
 
 [[ $MODELS_READY -eq 1 ]] || die "Installed, but without models. Fix the cause and re-run."

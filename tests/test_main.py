@@ -3,6 +3,8 @@
 import dataclasses
 import os
 import signal
+import subprocess
+import sys
 import threading
 import time
 
@@ -133,6 +135,16 @@ def test_missing_models_are_not_worth_a_restart(monkeypatch, sink, caplog):
     monkeypatch.setattr(stt, "build_recognizer", missing)
     assert app.main([]) == app.EXIT_NEEDS_FIXING
     assert "setup_models.py" in caplog.text
+
+
+def test_a_bad_setting_is_named_and_not_worth_a_restart():
+    result = subprocess.run(
+        [sys.executable, "-m", "speechllm_device", "--dry-run"],
+        env={**os.environ, "VAD_SILENCE_MS": "400ms"}, capture_output=True, text=True,
+    )
+    assert result.returncode == app.EXIT_NEEDS_FIXING
+    assert "VAD_SILENCE_MS='400ms'" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 @pytest.mark.parametrize("enabled", [True, False])

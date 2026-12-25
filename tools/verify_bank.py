@@ -34,7 +34,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "packages" / "speechllm-core" / "src"))
 
-from render_bank import duration_ms  # noqa: E402
+from render_bank import DURATION_TOLERANCE_MS, duration_ms, hash_file  # noqa: E402
 from speechllm_core.bank.manifest import BankManifest  # noqa: E402
 from speechllm_core.bank.numbering import UI_FOLDER, iter_bank_entries  # noqa: E402
 from speechllm_core.detection.phonemes import PHONEME_MAP  # noqa: E402
@@ -43,8 +43,6 @@ from speechllm_core.routing.templates import TEMPLATES  # noqa: E402
 
 MAX_WORDS = 10
 
-# Slack for ffprobe versions that estimate MP3 length slightly differently.
-DURATION_TOLERANCE_MS = 60
 
 
 def check_phoneme_coverage() -> list[str]:
@@ -103,12 +101,19 @@ def check_manifest(manifest_path: Path) -> list[str]:
     ]
 
 
-def check_audio(path: Path, rendered: Path, expected_ms: int | None) -> str | None:
-    """Compare one card file to the rendered bank, and to the length on record.
+def check_audio(
+    path: Path, rendered: Path, expected_ms: int | None, expected_hash: str
+) -> str | None:
+    """Compare one card file to what the manifest says was rendered.
+
+    Manifests without audio hashes have only the length on record, so there the
+    file is also compared to the rendered bank on this machine.
 
     The MP3s are not in git: a second machine may have none, or have some that
     are older than the manifest it just pulled.
     """
+    if expected_hash:
+        return None if hash_file(path) == expected_hash else "not the audio in the manifest"
     if rendered.exists() and not filecmp.cmp(path, rendered, shallow=False):
         return f"not the same audio as {rendered}"
     if expected_ms is None or shutil.which("ffprobe") is None:
@@ -127,23 +132,26 @@ def check_card(card: Path, manifest_path: Path) -> list[str]:
     if not card.exists():
         return [f"card path {card} does not exist"]
 
-    expected: dict[str, tuple[str, int | None]] = {
-        e.filename: (e.text, None) for e in iter_bank_entries()
+    expected: dict[str, tuple[str, int | None, str]] = {
+        e.filename: (e.text, None, "") for e in iter_bank_entries()
     }
     if manifest_path.exists():
         manifest = BankManifest.load(manifest_path)
-        expected.update({t.filename: (t.text, t.duration_ms) for t in manifest.tracks})
+        expected.update(
+            {t.filename: (t.text, t.duration_ms, t.audio_sha256) for t in manifest.tracks}
+        )
         for name, track in manifest.ui_tracks.items():
             expected[f"{UI_FOLDER:02d}/{track:03d}.mp3"] = (
                 f"ui sound {name}",
                 manifest.ui_durations_ms.get(name),
+                "",
             )
 
-    for filename, (what, expected_ms) in expected.items():
+    for filename, (what, expected_ms, expected_hash) in expected.items():
         if not (card / filename).exists():
             problems.append(f"missing on card: {filename} ({what!r})")
         elif wrong := check_audio(
-            card / filename, manifest_path.parent / filename, expected_ms
+            card / filename, manifest_path.parent / filename, expected_ms, expected_hash
         ):
             problems.append(f"wrong audio on card: {filename} ({what!r}) is {wrong}")
 

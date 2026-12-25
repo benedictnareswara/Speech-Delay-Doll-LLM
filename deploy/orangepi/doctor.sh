@@ -29,7 +29,12 @@ as_service() { (cd "$PREFIX" && sudo -u speechllm "$@"); }
 if [[ -f "$CONFIG" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]]; then
-            export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
+            key="${BASH_REMATCH[1]}" value="${BASH_REMATCH[2]}"
+            # systemd drops quotes around a value.
+            if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+                value="${BASH_REMATCH[1]}"
+            fi
+            export "$key=$value"
         fi
     done < "$CONFIG"
 fi
@@ -215,8 +220,8 @@ check_model() {  # name, python statement that loads it
 if [[ -x "$VENV" ]]; then
     check_model "Silero VAD" \
         "from speechllm_device.input.vad import SileroVAD; SileroVAD()"
-    check_model "Whisper (${STT_MODEL_SIZE:-tiny})" \
-        "from speechllm_device.input.stt import WhisperRecognizer; WhisperRecognizer()"
+    check_model "Recognizer (${RECOGNIZER:-whisper}, Whisper ${STT_MODEL_SIZE:-tiny})" \
+        "from speechllm_device.input.stt import build_recognizer; build_recognizer()"
 fi
 
 # ── Phrase bank ──────────────────────────────────────────────

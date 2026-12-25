@@ -184,3 +184,12 @@ class TestTransport:
     def test_reset_is_answered_only_by_what_follows_it(self):
         assert _player(build_frame(NOTIFY_ACK), b"", b"").reset() is False
         assert _player(b"", b"", build_frame(NOTIFY_INIT_DONE, 2)).reset() is True
+
+    def test_volume_is_set_again_when_the_module_restarts_by_itself(self):
+        player = _player()
+        player.set_volume(12)
+        sent = []
+        player._serial.write = sent.append
+        player._serial._replies = [build_frame(NOTIFY_INIT_DONE, 2)]
+        player.poll()
+        assert sent == [build_frame(CMD_SET_VOLUME, 12)]

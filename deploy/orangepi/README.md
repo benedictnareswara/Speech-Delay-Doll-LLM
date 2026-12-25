@@ -208,7 +208,7 @@ Settings are in `/etc/speechllm/device.env`, each explained there. Restart the s
 
 **Audio is never stored.** It is held in memory while an utterance is transcribed, then dropped. Nothing is sent anywhere.
 
-**The interaction log** is on by default, for reviewing sessions. It is `/var/log/speechllm/interactions.jsonl`, one JSON object per utterance, and it does hold what was said near the microphone, by the child or anyone else, as text:
+**The interaction log** is on by default, for reviewing sessions. It is `/var/log/speechllm/interactions.jsonl`, one JSON object per utterance that it answered, and it does hold what was said near the microphone, by the child or anyone else, as text:
 
 | Field | Content |
 |---|---|
@@ -218,7 +218,7 @@ Settings are in `/etc/speechllm/device.env`, each explained there. Restart the s
 | `source` | `template` if recognised, `fallback` if not |
 | `intent`, `technique` | How the reply was chosen |
 | `response`, `bank` | The reply, and its place in the phrase bank |
-| `spoken` | `false` if the reply was withheld or could not be played |
+| `spoken` | `false` if the reply could not be played |
 | `utterance_ms`, `end_reason`, `vad_peak` | Length of the sound, why it was taken to have ended, and how speech-like it was (0–1) |
 | `stt_ms`, `reply_ms` | Time spent transcribing, and from the end of the utterance to the start of the reply |
 

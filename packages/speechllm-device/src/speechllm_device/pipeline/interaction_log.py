@@ -37,7 +37,17 @@ class InteractionLog:
                     self._path.replace(self._old)
             fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with open(fd, "ab") as fh:
+                if self._ends_mid_line():
+                    fh.write(b"\n")
                 fh.write(line)
         except OSError as e:
             # A full or read-only filesystem must not end the session.
             logger.warning("Could not write interaction log: %s", e)
+
+    def _ends_mid_line(self) -> bool:
+        """True after a power cut during a write, which would spoil the next record too."""
+        with self._path.open("rb") as fh:
+            if fh.seek(0, os.SEEK_END) == 0:
+                return False
+            fh.seek(-1, os.SEEK_END)
+            return fh.read(1) != b"\n"

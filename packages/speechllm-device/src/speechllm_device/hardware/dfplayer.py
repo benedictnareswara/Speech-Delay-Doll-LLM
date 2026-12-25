@@ -202,6 +202,7 @@ class DFPlayer:
         self._boot_delay_s = boot_delay_s
         self._serial = None
         self._rx = bytearray()
+        self._volume: int | None = None
 
     # ── Lifecycle ────────────────────────────────────────────
 
@@ -267,6 +268,11 @@ class DFPlayer:
                 logger.error("DFPlayer error: %s", frame.error_text)
             elif frame.cmd == NOTIFY_SD_REMOVED:
                 logger.error("DFPlayer SD card removed")
+            elif frame.cmd == NOTIFY_INIT_DONE and self._volume is not None:
+                # It restarted by itself, usually after a dip in the 5V supply, and
+                # is back at its own default volume.
+                logger.warning("DFPlayer restarted; setting the volume again")
+                self.set_volume(self._volume)
             else:
                 logger.debug("DFPlayer ← 0x%02X param %d", frame.cmd, frame.param)
         return frames
@@ -281,6 +287,7 @@ class DFPlayer:
     def set_volume(self, volume: int) -> None:
         """Set output volume, 0-30."""
         volume = max(0, min(VOLUME_MAX, volume))
+        self._volume = volume
         self._send(CMD_SET_VOLUME, volume)
 
     def play(self, folder: int, track: int) -> None:

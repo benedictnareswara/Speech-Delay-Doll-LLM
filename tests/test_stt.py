@@ -97,3 +97,64 @@ def test_unsure_or_unknown_sounds_give_no_text(monkeypatch, answer, expected):
     monkeypatch.setattr(sounds.SoundClassifier, "classify", lambda _self, _vector: answer)
     result = sounds.SoundRecognizer(min_confidence=0.5).transcribe(SHORT)
     assert (result.text, result.confidence) == expected
+
+
+def test_shipped_weights_recognize_a_known_sound():
+    """Each label's weights, read as a sound, must come back as that label's word."""
+    classifier = sounds.SoundClassifier()
+    for i, word in enumerate(classifier.words):
+        w = classifier._weights[:-1]
+        direction = w[:, i] - np.delete(w, i, axis=1).mean(axis=1)
+        direction *= 20 / np.linalg.norm(direction)
+        heard, confidence = classifier.classify(classifier._mean + classifier._scale * direction)
+        assert heard == word
+        assert confidence > 0.5
+
+
+def test_order_within_a_sound_matters():
+    audio = np.ones(20 * sounds.FRAME, dtype=np.float32)
+    rising = np.repeat(np.arange(20.0), 2).reshape(20, 2)
+    vector = sounds.describe(rising, audio)
+    means = vector[: 2 * sounds.PARTS : 2]
+    assert list(means) == sorted(means) and means[0] < means[-1]
+
+
+def test_sounds_refuses_a_whisper_size_it_was_not_trained_on(monkeypatch):
+    monkeypatch.setattr(sounds, "load_whisper", lambda: None)
+    monkeypatch.setattr(sounds, "encode", lambda _model, _audio: np.ones((160, 512)))
+    with pytest.raises(ValueError, match="STT_MODEL_SIZE"):
+        sounds.SoundRecognizer()
+
+
+def test_sounds_scales_int16_audio(monkeypatch):
+    seen = []
+
+    def encode(_model, audio):
+        seen.append(audio)
+        return np.ones((160, 384))
+
+    monkeypatch.setattr(sounds, "load_whisper", lambda: None)
+    monkeypatch.setattr(sounds, "encode", encode)
+    sounds.SoundRecognizer().transcribe(SHORT)
+    assert seen[-1].dtype == np.float32 and seen[-1].max() == 0.5
+
+
+def test_recognizer_setting_selects_the_class(monkeypatch):
+    monkeypatch.setattr(sounds, "SoundRecognizer", lambda: "sounds")
+    monkeypatch.setattr(stt, "WhisperRecognizer", lambda: "whisper")
+    for name in ("sounds", "whisper"):
+        monkeypatch.setattr(stt, "settings", dataclasses.replace(stt.settings, recognizer=name))
+        assert stt.build_recognizer() == name
+
+
+def test_whisper_is_held_to_indonesian_and_a_few_tokens(monkeypatch):
+    options = {}
+
+    def transcribe(_audio, **given):
+        options.update(given)
+        return iter([]), None
+
+    monkeypatch.setattr(stt, "load_whisper", lambda: SimpleNamespace(transcribe=transcribe))
+    stt.WhisperRecognizer().transcribe(SHORT)
+    assert options["language"] == "id"
+    assert options["max_new_tokens"] == 16

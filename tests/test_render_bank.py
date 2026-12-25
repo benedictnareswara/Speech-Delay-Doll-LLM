@@ -72,6 +72,15 @@ def render(out: Path, *args: str) -> int:
     return render_bank.main(["--out", str(out), *args])
 
 
+def forget_hashes(out: Path) -> None:
+    """Make the manifest look like the ones written before audio hashes."""
+    path = out / "manifest.json"
+    manifest = json.loads(path.read_text())
+    for track in manifest["tracks"]:
+        del track["audio_sha256"]
+    path.write_text(json.dumps(manifest))
+
+
 def assert_files_match_manifest(out: Path) -> None:
     manifest = json.loads((out / "manifest.json").read_text())
     wrong = {}
@@ -129,14 +138,32 @@ class TestRender:
         assert render(tmp_path / "bank") == 0
         assert_files_match_manifest(tmp_path / "bank")
 
-    def test_damaged_file_stops_a_reuse_and_is_replaced_once_deleted(self, bank, synth, capsys):
-        damaged = bank / "01/001.mp3"
-        damaged.write_text("")
-        assert render(bank) == 1
-        assert str(damaged) in capsys.readouterr().out
-        damaged.unlink()
+    @pytest.mark.parametrize("content", ["", "Another phrase!"])
+    def test_a_file_that_is_not_what_was_rendered_is_replaced(self, bank, synth, content):
+        (bank / "01/001.mp3").write_text(content)
         assert render(bank) == 0
         assert synth.calls == [TEMPLATES["A"][0]]
+        assert_files_match_manifest(bank)
+
+    @pytest.mark.parametrize("hashes", [True, False])
+    def test_a_newer_manifest_over_older_files_reuses_none_of_the_wrong_ones(
+        self, bank, synth, templates, hashes
+    ):
+        """Git carries the manifest but not the MP3s."""
+        older = {p: p.read_bytes() for p in bank.rglob("*.mp3")}
+        templates["A"].insert(0, "Aku! Ini aku!")
+        assert render(bank) == 0
+        if not hashes:
+            forget_hashes(bank)
+        for path, content in older.items():
+            path.write_bytes(content)
+        assert render(bank) == 0
+        assert_files_match_manifest(bank)
+
+    def test_a_manifest_without_hashes_still_allows_reuse(self, bank, synth):
+        forget_hashes(bank)
+        assert render(bank) == 0
+        assert synth.calls == []
         assert_files_match_manifest(bank)
 
     def test_failed_run_resumes_without_repeating_work(self, tmp_path, synth, templates):
@@ -223,6 +250,7 @@ class TestVerifyCard:
         assert "wrong audio" in problems[0] and "01/001.mp3" in problems[0]
 
     def test_wrong_length_is_caught_without_the_rendered_files(self, bank, card):
+        forget_hashes(bank)
         for path in bank.glob("0?/*.mp3"):
             path.unlink()
         assert self.verify(bank, card) == []
@@ -231,8 +259,17 @@ class TestVerifyCard:
         problems = self.verify(bank, card)
         assert ["ms long" in problems[0], "not playable" in problems[1]] == [True, True]
 
+    def test_other_audio_of_the_same_length_is_caught_by_its_hash(self, bank, card):
+        for path in bank.glob("0?/*.mp3"):
+            path.unlink()
+        track = card / "01/001.mp3"
+        track.write_text(track.read_text()[::-1])
+        problems = self.verify(bank, card)
+        assert len(problems) == 1 and "not the audio in the manifest" in problems[0]
+
     def test_rendered_files_older_than_the_manifest_do_not_vouch_for_the_card(self, bank, card):
         """After pulling a new manifest, old audio on both sides still matches itself."""
+        forget_hashes(bank)
         path = bank / "manifest.json"
         manifest = json.loads(path.read_text())
         manifest["tracks"][0]["duration_ms"] += 1000

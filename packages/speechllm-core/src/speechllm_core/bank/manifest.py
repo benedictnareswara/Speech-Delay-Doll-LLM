@@ -34,6 +34,8 @@ class Track:
     duration_ms: int
     sha256: str
     voice: str
+    # Hash of the MP3 itself. Empty in manifests written before it was recorded.
+    audio_sha256: str = ""
 
     @property
     def filename(self) -> str:
@@ -61,7 +63,14 @@ class BankManifest:
 
     @classmethod
     def load(cls, path: Path) -> BankManifest:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        """Read a manifest. Raises BankMismatchError if it is damaged or outdated."""
+        try:
+            return cls._parse(json.loads(Path(path).read_text(encoding="utf-8")))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise BankMismatchError(f"{path} is damaged ({e!r}). Restore it from git.") from e
+
+    @classmethod
+    def _parse(cls, raw: dict) -> BankManifest:
         if raw.get("version") != MANIFEST_VERSION:
             raise BankMismatchError(
                 f"Manifest version {raw.get('version')} != expected {MANIFEST_VERSION}. "

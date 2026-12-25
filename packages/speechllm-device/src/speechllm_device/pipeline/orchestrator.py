@@ -211,10 +211,8 @@ class Orchestrator:
         self.stats.stt_ms.append(stt_ms)
 
         # ── Route ────────────────────────────────────────────
-        # Whisper's language_probability is a poor confidence proxy for babble,
-        # so the VAD's acoustic confidence is used when it is the lower of the
-        # two — better to route a real sound as NOISE than to act on a
-        # hallucinated word.
+        # The lower of the two: better to treat a real sound as NOISE than to act
+        # on a word that Whisper made up from something that was barely speech.
         confidence = min(recognition.confidence, utterance.peak_confidence)
         phoneme_result = extract_phoneme(recognition.text, confidence)
         response = self._router.route(phoneme_result)
@@ -227,11 +225,11 @@ class Orchestrator:
 
         if self._should_answer(response, started):
             spoken = self._speak(response)
+            self._log_interaction(utterance, recognition.text, response, stt_ms, reply_ms, spoken)
         else:
-            spoken = False
+            # Not logged either: a television left on would push the child's own
+            # records out of the log within a day.
             logger.info("Not answering: %d unrecognised sounds in a row", self._noise_streak)
-
-        self._log_interaction(utterance, recognition.text, response, stt_ms, reply_ms, spoken)
         self._recover()
 
     def _speak(self, response: TherapyResponse) -> bool:

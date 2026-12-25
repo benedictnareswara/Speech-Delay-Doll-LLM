@@ -66,14 +66,20 @@ def load_wavs(directory: Path) -> list[np.ndarray]:
 
 def record_clips(count: int, out_dir: Path, duration_s: float = 2.0) -> None:
     import sounddevice as sd
+    import soxr
+    from speechllm_core.settings import settings
+    from speechllm_device.input.capture import find_input_device
 
+    device = find_input_device(settings.audio_input_device)
+    rate = settings.audio_capture_rate or SAMPLE_RATE
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"Recording {count} clips of {duration_s}s into {out_dir}")
     for i in range(count):
         input(f"  [{i + 1}/{count}] press Enter, then make a sound...")
-        audio = sd.rec(int(SAMPLE_RATE * duration_s), samplerate=SAMPLE_RATE,
-                       channels=1, dtype="int16")
+        audio = sd.rec(int(rate * duration_s), samplerate=rate,
+                       channels=1, dtype="int16", device=device)
         sd.wait()
+        audio = soxr.resample(audio[:, 0], rate, SAMPLE_RATE)
         path = out_dir / f"clip_{i:02d}.wav"
         with wave.open(str(path), "wb") as wf:
             wf.setnchannels(1)

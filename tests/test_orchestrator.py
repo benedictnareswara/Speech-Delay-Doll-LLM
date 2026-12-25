@@ -291,7 +291,7 @@ class TestPersistentNoise:
 
 
 class TestInteractionLog:
-    def test_writes_one_jsonl_record_per_turn(self, tmp_path):
+    def test_writes_one_jsonl_record_per_answered_sound(self, tmp_path):
         path = tmp_path / "interactions.jsonl"
         orchestrator, _, _ = build(
             ["ma", "zzzz", "zzzz"],
@@ -302,9 +302,10 @@ class TestInteractionLog:
         orchestrator.run()
 
         records = [json.loads(line) for line in path.read_text().splitlines()]
-        assert [r["phoneme"] for r in records] == ["MA", "NOISE", "NOISE"]
-        assert [r["transcript"] for r in records] == ["ma", "zzzz", "zzzz"]
-        assert [r["spoken"] for r in records] == [True, True, False]
+        # The third was ignored as persistent noise, so it takes no space.
+        assert [r["phoneme"] for r in records] == ["MA", "NOISE"]
+        assert [r["transcript"] for r in records] == ["ma", "zzzz"]
+        assert [r["spoken"] for r in records] == [True, True]
 
     def test_unwritable_log_does_not_break_the_session(self, tmp_path):
         # A full or read-only filesystem must not end a therapy session.

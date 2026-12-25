@@ -14,37 +14,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
-from speechllm_core.settings import settings
-
 logger = logging.getLogger(__name__)
-
-
-def levenshtein_distance(a: str, b: str) -> int:
-    """Edit distance between two short strings.
-
-    Hand-rolled rather than pulled from python-Levenshtein, which drags in the
-    rapidfuzz C extension and has already broken one Orange Pi install.
-    """
-    if a == b:
-        return 0
-    if not a:
-        return len(b)
-    if not b:
-        return len(a)
-
-    previous = list(range(len(b) + 1))
-    for i, char_a in enumerate(a, start=1):
-        current = [i]
-        for j, char_b in enumerate(b, start=1):
-            current.append(
-                min(
-                    previous[j] + 1,                      # deletion
-                    current[j - 1] + 1,                   # insertion
-                    previous[j - 1] + (char_a != char_b),  # substitution
-                )
-            )
-        previous = current
-    return previous[-1]
 
 
 @dataclass
@@ -56,7 +26,6 @@ class PhonemeResult:
     category: str        # "vowel", "syllable", "early_word", "noise"
 
 
-# ── Exact Match Map ──────────────────────────────────────────
 # Maps recognizer text output → (canonical_phoneme, category)
 PHONEME_MAP: dict[str, tuple[str, str]] = {
     # ── Pure Vowels ──
@@ -141,10 +110,8 @@ _NOT_LETTERS = re.compile(r"[\W\d_]+")
 _LONG_VOWEL = re.compile(r"([aiueo])\1+")
 _REPEATED = re.compile(r"(\w{1,3}?)\1{2,}")
 
-# Fuzzy matching only reaches words this long. One edit turns a two-letter
-# syllable into almost any other, so "bu" would match "u" and "dia" would match
-# "da". It also has to agree on the first letter: "nama" is not "mama".
-FUZZY_MIN_LENGTH = 5
+# Laughter, which would otherwise shrink to the vowel "ha".
+_LAUGHTER = re.compile(r"(h[aiueo])\1+")
 
 
 def _syllables(raw_text: str) -> list[str]:
@@ -156,43 +123,35 @@ def _syllables(raw_text: str) -> list[str]:
     """
     words = _NOT_LETTERS.sub(" ", raw_text.lower()).split()
     words = [_LONG_VOWEL.sub(r"\1", word) for word in words]
-    return [m.group(1) if (m := _REPEATED.fullmatch(word)) else word for word in words]
-
-
-def _match(word: str) -> tuple[str, str, int] | None:
-    """Return (phoneme, category, edits) for one word, or None."""
-    if word in PHONEME_MAP:
-        return (*PHONEME_MAP[word], 0)
-    if len(word) < FUZZY_MIN_LENGTH:
-        return None
-    distance, key = min(
-        (levenshtein_distance(word, key), key)
-        for key in PHONEME_MAP
-        if len(key) >= FUZZY_MIN_LENGTH
-    )
-    if distance > settings.phoneme_fuzzy_max_distance or key[0] != word[0]:
-        return None
-    return (*PHONEME_MAP[key], distance)
+    return [
+        m.group(1)
+        if (m := _REPEATED.fullmatch(word)) and not _LAUGHTER.fullmatch(word)
+        else word
+        for word in words
+    ]
 
 
 def extract_phoneme(raw_text: str, recognizer_confidence: float) -> PhonemeResult:
     """Map recognizer text to a canonical phoneme, or NOISE.
 
     Every word is looked up and the most frequent label wins, the earliest on a
-    tie. At least half of the words have to match, which keeps a sentence spoken
+    tie. More than half of the words have to match, which keeps a sentence spoken
     near the device from counting because it happens to contain "ini" or "mau".
+
+    Near misses are not accepted. One edit turns a short sound into almost any
+    other ("dia" and "da", "nama" and "mama"), and it is not worth it for the
+    longer words either: "makin" and "makan" are both ordinary Indonesian.
     """
     words = _syllables(raw_text)
-    matches = [m for m in map(_match, words) if m is not None]
-    if not matches or 2 * len(matches) < len(words):
+    matches = [PHONEME_MAP[word] for word in words if word in PHONEME_MAP]
+    if 2 * len(matches) <= len(words):
         logger.debug("No phoneme match for %r", raw_text)
         return PhonemeResult(phoneme="NOISE", confidence=0.0, raw_text=raw_text, category="noise")
 
-    counts = Counter(phoneme for phoneme, _, _ in matches)
-    phoneme, category, edits = max(matches, key=lambda m: (counts[m[0]], -m[2]))
+    [((phoneme, category), _)] = Counter(matches).most_common(1)
     return PhonemeResult(
         phoneme=phoneme,
-        confidence=recognizer_confidence * (1.0 - 0.3 * edits),
+        confidence=recognizer_confidence,
         raw_text=raw_text,
         category=category,
     )

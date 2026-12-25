@@ -67,12 +67,23 @@ def _env_str(key: str, default: str) -> str:
     return os.getenv(key, default)
 
 
+def _number(key: str, default, kind):
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    try:
+        return kind(raw)
+    except ValueError:
+        wanted = "a whole number" if kind is int else "a number"
+        raise ValueError(f"{key}={raw!r} is not {wanted}") from None
+
+
 def _env_int(key: str, default: int) -> int:
-    return int(os.getenv(key, str(default)))
+    return _number(key, default, int)
 
 
 def _env_float(key: str, default: float) -> float:
-    return float(os.getenv(key, str(default)))
+    return _number(key, default, float)
 
 
 def _env_path(key: str, default: Path) -> Path:
@@ -133,9 +144,6 @@ class Settings:
     # Whisper's mean token probability, which is low even for words it gets right.
     phoneme_confidence_threshold: float = field(
         default_factory=lambda: _env_float("PHONEME_CONFIDENCE_THRESHOLD", 0.25)
-    )
-    phoneme_fuzzy_max_distance: int = field(
-        default_factory=lambda: _env_int("PHONEME_FUZZY_MAX_DISTANCE", 1)
     )
 
     # ── Phrase bank ──────────────────────────────────────────

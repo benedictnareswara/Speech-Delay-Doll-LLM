@@ -6,17 +6,20 @@ Train the closed-set sound classifier (RECOGNIZER=sounds).
     python tools/train_sounds.py corpus/
 
 First it scores each voice with a classifier that never heard that voice or a
-close relative of it, and prints the result. Those are the numbers to quote. Then
-it trains on every voice and writes input/sounds.npz for the device.
+close relative of it, nor, for words and sentences it should ignore, the same text
+in another voice. Those are the numbers to quote. Then it trains on everything and
+writes input/sounds.npz for the device, replacing the one in the checkout.
 
 The corpus layout is the one in tools/eval_recognition.py. Recordings of real
-children can be added to it as further groups, and are worth far more than
-additional synthetic voices.
+children are worth far more than additional synthetic voices: copy them in as
+further groups, one folder per child.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -36,6 +39,8 @@ from speechllm_device.input.stt import load_whisper  # noqa: E402
 # Fixed before any held-out voice was scored; not a tuned value.
 RIDGE = 300.0
 
+TEXT_FOLDS = 5
+
 # What the recognizer reports for each label. extract_phoneme() maps it back.
 WORDS = {"NOISE": "", "JARGON": "lala"}
 
@@ -46,32 +51,63 @@ def speaker_of(group: str) -> str:
 
 def family_of(speaker: str) -> str:
     """Voices that share an engine or a model count as one when holding out."""
-    return "espeak" if speaker.startswith("espeak") else re.sub(r"-\d+$", "", speaker)
+    if speaker.startswith("espeak-"):
+        return "espeak"
+    # Piper names end in a quality, then the speaker for multi-speaker models.
+    return re.sub(r"(-(?:x_low|low|medium|high))-\d+$", r"\1", speaker)
 
 
-def load(corpus: Path, cache: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def text_fold(name: str) -> int:
+    """Which fifth of the ignored words and sentences a clip belongs to, or -1.
+
+    The same out-of-vocabulary words are spoken by every voice. Unless the words
+    are held out too, the score only shows that it learned this list.
+    """
+    label, group, stem = Path(name).with_suffix("").parts
+    if label != "NOISE" or not group.startswith(("words-", "sentences-")):
+        return -1
+    text = stem.rsplit("_x", 1)[0]
+    return hashlib.sha256(text.encode()).digest()[0] % TEXT_FOLDS
+
+
+def load(corpus: Path, cache: Path) -> tuple[list[str], np.ndarray]:
+    """Return clip names and their vectors, encoding only audio not seen before."""
     paths = sorted(corpus.glob("*/*/*.wav"))
-    if not paths:
-        raise SystemExit(f"No <LABEL>/<group>/*.wav under {corpus}")
     known: dict[str, np.ndarray] = {}
     if cache.exists():
         with np.load(cache) as data:
-            known = dict(zip(data["names"], data["vectors"], strict=True))
+            known = dict(zip(data["hashes"], data["vectors"], strict=True))
+    # Keyed by content, because a regenerated clip keeps its name.
+    hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
     model = None
-    for i, path in enumerate(paths):
-        name = str(path.relative_to(corpus))
-        if name in known:
+    for i, (path, digest) in enumerate(zip(paths, hashes, strict=True)):
+        if digest in known:
             continue
         model = model or load_whisper()
         audio = read_wav(path).astype(np.float32) / 32768.0
-        known[name] = describe(encode(model, audio), audio)
+        known[digest] = describe(encode(model, audio), audio)
         if i % 200 == 0:
             print(f"  encoded {i}/{len(paths)}", flush=True)
-    names = [str(p.relative_to(corpus)) for p in paths]
-    vectors = np.stack([known[n] for n in names])
-    np.savez(cache, names=names, vectors=vectors)
-    parts = [Path(n).parts for n in names]
-    return vectors, np.array([p[0] for p in parts]), np.array([p[1] for p in parts])
+    if not paths:
+        return [], np.zeros((0, 0))
+    vectors = np.stack([known[digest] for digest in hashes])
+    np.savez(cache, hashes=hashes, vectors=vectors)
+    return [path.relative_to(corpus).as_posix() for path in paths], vectors
+
+
+def held_out_scores(
+    x: np.ndarray, y: np.ndarray, classes: int, families: np.ndarray, folds: np.ndarray
+) -> np.ndarray:
+    """Score every clip with a model that saw neither its voice nor its text."""
+    scores = np.zeros((len(x), classes))
+    for family in sorted(set(families)):
+        for fold in sorted(set(folds[families == family])):
+            test = (families == family) & (folds == fold)
+            train = families != family
+            if fold >= 0:
+                train &= folds != fold
+            scores[test] = score(fit(x[train], y[train], classes), x[test])
+    return scores
 
 
 def fit(x: np.ndarray, y: np.ndarray, classes: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -110,18 +146,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("corpus", type=Path)
     parser.add_argument("--out", type=Path, default=WEIGHTS)
+    parser.add_argument("--save", type=Path, metavar="JSON",
+                        help="save the held-out answers, for eval_recognition.py compare")
     args = parser.parse_args(argv)
 
-    x, labels, groups = load(args.corpus, args.corpus / "encoded.npz")
+    names, x = load(args.corpus, args.corpus / "encoded.npz")
+    labels = np.array([name.split("/")[0] for name in names])
+    groups = [name.split("/")[1] for name in names]
+    families = np.array([family_of(speaker_of(g)) for g in groups])
+    if "NOISE" not in labels:
+        parser.error(f"{args.corpus} needs a NOISE/<group>/ folder of sounds to ignore")
+    if len(set(families[labels != "NOISE"])) < 3:
+        parser.error("need at least 3 speakers, to score each on a model trained without it")
+
     classes = sorted(set(labels))
     y = np.array([classes.index(label) for label in labels])
     noise = classes.index("NOISE")
-    families = np.array([family_of(speaker_of(g)) for g in groups])
-
-    held_out = np.zeros((len(x), len(classes)))
-    for family in sorted(set(families)):
-        test = families == family
-        held_out[test] = score(fit(x[~test], y[~test], len(classes)), x[test])
+    folds = np.array([text_fold(name) for name in names])
+    held_out = held_out_scores(x, y, len(classes), families, folds)
     margin, best = margins(held_out), held_out.argmax(axis=1)
 
     # Each family's confidence is calibrated on the others, so the threshold's
@@ -132,6 +174,14 @@ def main(argv: list[str] | None = None) -> int:
         slope, offset = calibrate(margin[~test], best[~test] == y[~test])
         confidence[test] = 1 / (1 + np.exp(-(slope * margin[test] + offset)))
     heard = np.where(confidence >= settings.sounds_min_confidence, best, noise)
+
+    if args.save:
+        rows = [
+            {"clip": n, "label": label, "group": g, "heard": classes[h], "text": "",
+             "confidence": round(float(c), 3), "ms": 0.0}
+            for n, label, g, h, c in zip(names, labels, groups, heard, confidence, strict=True)
+        ]
+        args.save.write_text(json.dumps(rows, indent=1), encoding="utf-8")
 
     def line(name: str, keep: np.ndarray) -> None:
         right = np.mean(heard[keep] == y[keep])

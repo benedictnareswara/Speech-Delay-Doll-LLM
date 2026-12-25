@@ -70,6 +70,10 @@ class SoundClassifier:
             self._weights = data["weights"].astype(np.float32)
             self._slope, self._offset = (float(x) for x in data["calibration"])
 
+    @property
+    def width(self) -> int:
+        return len(self._mean)
+
     def classify(self, vector: np.ndarray) -> tuple[str, float]:
         """Return the word for the best label ("" for none) and P(correct)."""
         scores = np.append((vector - self._mean) / self._scale, 1.0) @ self._weights
@@ -91,6 +95,14 @@ class SoundRecognizer:
             settings.sounds_min_confidence if min_confidence is None else min_confidence
         )
         self._model = load_whisper()
+        # Fails here rather than on the first sound if the weights do not fit.
+        silence = np.zeros(16000, dtype=np.float32)
+        width = len(describe(encode(self._model, silence), silence))
+        if width != self._classifier.width:
+            raise ValueError(
+                f"RECOGNIZER=sounds was trained on Whisper tiny and does not fit "
+                f"STT_MODEL_SIZE={settings.stt_model_size}"
+            )
 
     def transcribe(self, audio: np.ndarray) -> RecognitionResult:
         if audio.dtype != np.float32:

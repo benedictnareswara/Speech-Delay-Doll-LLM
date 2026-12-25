@@ -41,3 +41,13 @@ def test_size_is_bounded_and_the_newest_records_survive(path):
     assert mode(old) == 0o600
     kept = [json.loads(line)["n"] for f in (old, path) for line in f.read_text().splitlines()]
     assert kept == list(range(kept[0], 100))
+
+
+def test_a_record_cut_short_by_a_power_loss_does_not_spoil_the_next(path):
+    log = InteractionLog(path, max_bytes=1000)
+    log.append({"n": 1})
+    with path.open("a") as fh:
+        fh.write('{"n": 2, "tran')
+    log.append({"n": 3})
+    lines = path.read_text().splitlines()
+    assert [json.loads(line) for line in (lines[0], lines[2])] == [{"n": 1}, {"n": 3}]
