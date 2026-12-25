@@ -37,3 +37,13 @@ def test_documented_values_are_the_defaults(monkeypatch):
         if isinstance(value, Path):
             value = settings_module.REPO_ROOT / value
         assert value == getattr(defaults, f.name), f.name
+
+
+def test_device_env_values_lose_their_quotes_as_under_systemd(tmp_path, monkeypatch):
+    env = tmp_path / "device.env"
+    env.write_text('AUDIO_INPUT_DEVICE="USB PnP Sound"\n')
+    monkeypatch.setattr(settings_module, "DEVICE_ENV_FILE", env)
+    monkeypatch.setenv("AUDIO_INPUT_DEVICE", "x")  # so that monkeypatch restores it
+    monkeypatch.delenv("AUDIO_INPUT_DEVICE")
+    settings_module._load_device_env()
+    assert Settings().audio_input_device == "USB PnP Sound"

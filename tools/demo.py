@@ -148,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        from speechllm_device.input.stt import WhisperRecognizer
+        from speechllm_device.input.stt import build_recognizer
         from speechllm_device.input.vad import SileroVAD
 
         capture = WavCapture(args.wav)
@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        vad, recognizer = SileroVAD(), WhisperRecognizer()
+        vad, recognizer = SileroVAD(), build_recognizer()
     except Exception as e:  # noqa: BLE001 - onnxruntime and huggingface-hub raise their own types
         print(f"Could not load the models: {e}\nRun: python setup_models.py")
         return 1

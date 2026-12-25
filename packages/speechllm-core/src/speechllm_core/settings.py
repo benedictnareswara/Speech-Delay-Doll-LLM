@@ -53,7 +53,11 @@ def _load_device_env() -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip())
+        value = value.strip()
+        # systemd drops surrounding quotes, so a hand-started run must as well.
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key.strip(), value)
 
 
 _load_device_env()
@@ -105,6 +109,14 @@ class Settings:
     )
 
     # ── Speech recognition ───────────────────────────────────
+    # "whisper": Whisper writes text, which is matched to a label.
+    # "sounds": Whisper's encoder and a classifier for our labels. Better on bare
+    # syllables, but trained on synthetic voices only. See input/sounds.py.
+    recognizer: str = field(default_factory=lambda: _env_str("RECOGNIZER", "whisper"))
+    # The classifier stays silent below this estimated chance of being right.
+    sounds_min_confidence: float = field(
+        default_factory=lambda: _env_float("SOUNDS_MIN_CONFIDENCE", 0.5)
+    )
     stt_model_size: str = field(default_factory=lambda: _env_str("STT_MODEL_SIZE", "tiny"))
     stt_language: str = field(default_factory=lambda: _env_str("STT_LANGUAGE", "id"))
     stt_compute_type: str = field(
@@ -118,8 +130,9 @@ class Settings:
     stt_max_new_tokens: int = field(default_factory=lambda: _env_int("STT_MAX_NEW_TOKENS", 16))
 
     # ── Phoneme extraction ───────────────────────────────────
+    # Whisper's mean token probability, which is low even for words it gets right.
     phoneme_confidence_threshold: float = field(
-        default_factory=lambda: _env_float("PHONEME_CONFIDENCE_THRESHOLD", 0.4)
+        default_factory=lambda: _env_float("PHONEME_CONFIDENCE_THRESHOLD", 0.25)
     )
     phoneme_fuzzy_max_distance: int = field(
         default_factory=lambda: _env_int("PHONEME_FUZZY_MAX_DISTANCE", 1)

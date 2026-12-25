@@ -74,7 +74,7 @@ class FakeSTT:
             raise RuntimeError("simulated transcription failure")
         word = self._words[self._i % len(self._words)]
         self._i += 1
-        return RecognitionResult(text=word, confidence=0.88, is_partial=False)
+        return RecognitionResult(text=word, confidence=0.88)
 
 
 class RecordingSink:

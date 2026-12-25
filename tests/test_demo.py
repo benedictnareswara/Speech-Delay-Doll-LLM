@@ -62,7 +62,7 @@ def test_every_sound_in_a_recording_goes_through_the_pipeline(tmp_path, capsys, 
     )
     heard = iter(["ma", "susu"])
     recognizer = SimpleNamespace(
-        transcribe=lambda audio: RecognitionResult(next(heard), 0.9, is_partial=False)
+        transcribe=lambda audio: RecognitionResult(next(heard), 0.9)
     )
     assert demo.play_recording(demo.WavCapture(path), LoudIsSpeech(), recognizer) == 2
     out = capsys.readouterr().out

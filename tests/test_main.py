@@ -50,7 +50,7 @@ class VAD:
 
 class Recognizer:
     def transcribe(self, audio):
-        return stt.RecognitionResult(text="ma", confidence=0.9, is_partial=False)
+        return stt.RecognitionResult(text="ma", confidence=0.9)
 
 
 class BrokenRecognizer(Recognizer):
@@ -91,7 +91,7 @@ def sink(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(capture, "AudioCapture", Capture)
     monkeypatch.setattr(vad, "SileroVAD", VAD)
-    monkeypatch.setattr(stt, "WhisperRecognizer", Recognizer)
+    monkeypatch.setattr(stt, "build_recognizer", Recognizer)
     monkeypatch.setattr("speechllm_device.pipeline.orchestrator.settings",
                         dataclasses.replace(settings, speak_cooldown_ms=0))
     handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
@@ -121,7 +121,7 @@ def test_a_lost_microphone_exits_for_a_restart(monkeypatch, sink, caplog):
 
 
 def test_a_recognizer_that_keeps_failing_exits_for_a_restart(monkeypatch, sink):
-    monkeypatch.setattr(stt, "WhisperRecognizer", BrokenRecognizer)
+    monkeypatch.setattr(stt, "build_recognizer", BrokenRecognizer)
     assert app.main([]) == app.EXIT_RETRY
     assert sink.closed
 
@@ -130,7 +130,7 @@ def test_missing_models_are_not_worth_a_restart(monkeypatch, sink, caplog):
     def missing():
         raise RuntimeError("not in the cache")
 
-    monkeypatch.setattr(stt, "WhisperRecognizer", missing)
+    monkeypatch.setattr(stt, "build_recognizer", missing)
     assert app.main([]) == app.EXIT_NEEDS_FIXING
     assert "setup_models.py" in caplog.text
 

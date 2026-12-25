@@ -122,13 +122,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # ── Models ───────────────────────────────────────────────
-    from speechllm_device.input.stt import WhisperRecognizer
+    from speechllm_device.input.stt import build_recognizer
     from speechllm_device.input.vad import SileroVAD
 
     warm_start = time.monotonic()
     try:
         vad = SileroVAD(str(settings.vad_model_path))
-        recognizer = WhisperRecognizer()
+        recognizer = build_recognizer()
     except Exception as e:  # noqa: BLE001 - every library here has its own
         logger.error("Could not load the models: %s", e)
         logger.error("With a network connection, run: python setup_models.py")

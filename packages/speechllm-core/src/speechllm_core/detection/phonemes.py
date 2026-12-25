@@ -18,6 +18,8 @@ At this stage, children typically produce:
 """
 
 import logging
+import re
+from collections import Counter
 from dataclasses import dataclass
 
 from speechllm_core.settings import settings
@@ -111,6 +113,7 @@ PHONEME_MAP: dict[str, tuple[str, str]] = {
     "dada":  ("DA", "syllable"),
     "ta":    ("TA", "syllable"),
     "tah":   ("TA", "syllable"),
+    "tata":  ("TA", "syllable"),
     "na":    ("NA", "syllable"),
     "nah":   ("NA", "syllable"),
 
@@ -141,6 +144,7 @@ PHONEME_MAP: dict[str, tuple[str, str]] = {
 
     # ── Melodic Jargon (common babble patterns) ──
     "la":     ("JARGON", "jargon"),
+    "lala":   ("JARGON", "jargon"),
     "lalala": ("JARGON", "jargon"),
     "nana":   ("NA", "syllable"),
     "dede":   ("DA", "syllable"),
@@ -148,73 +152,62 @@ PHONEME_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+_NOT_LETTERS = re.compile(r"[\W\d_]+")
+_LONG_VOWEL = re.compile(r"([aiueo])\1+")
+_REPEATED = re.compile(r"(\w{1,3}?)\1{2,}")
+
+# Fuzzy matching only reaches words this long. One edit turns a two-letter
+# syllable into almost any other, so "bu" would match "u" and "dia" would match
+# "da". It also has to agree on the first letter: "nama" is not "mama".
+FUZZY_MIN_LENGTH = 5
+
+
+def _syllables(raw_text: str) -> list[str]:
+    """Split recognizer text into comparable words.
+
+    Whisper writes sentences, so the same sound comes back as "Ma!", "ma, ma" or
+    "Maaaa". Punctuation goes, held vowels shrink to one letter, and a word that
+    is one syllable three or more times ("mamama") shrinks to that syllable.
+    """
+    words = _NOT_LETTERS.sub(" ", raw_text.lower()).split()
+    words = [_LONG_VOWEL.sub(r"\1", word) for word in words]
+    return [m.group(1) if (m := _REPEATED.fullmatch(word)) else word for word in words]
+
+
+def _match(word: str) -> tuple[str, str, int] | None:
+    """Return (phoneme, category, edits) for one word, or None."""
+    if word in PHONEME_MAP:
+        return (*PHONEME_MAP[word], 0)
+    if len(word) < FUZZY_MIN_LENGTH:
+        return None
+    distance, key = min(
+        (levenshtein_distance(word, key), key)
+        for key in PHONEME_MAP
+        if len(key) >= FUZZY_MIN_LENGTH
+    )
+    if distance > settings.phoneme_fuzzy_max_distance or key[0] != word[0]:
+        return None
+    return (*PHONEME_MAP[key], distance)
+
+
 def extract_phoneme(raw_text: str, recognizer_confidence: float) -> PhonemeResult:
+    """Map recognizer text to a canonical phoneme, or NOISE.
+
+    Every word is looked up and the most frequent label wins, the earliest on a
+    tie. At least half of the words have to match, which keeps a sentence spoken
+    near the device from counting because it happens to contain "ini" or "mau".
     """
-    Extract canonical phoneme from recognized text.
+    words = _syllables(raw_text)
+    matches = [m for m in map(_match, words) if m is not None]
+    if not matches or 2 * len(matches) < len(words):
+        logger.debug("No phoneme match for %r", raw_text)
+        return PhonemeResult(phoneme="NOISE", confidence=0.0, raw_text=raw_text, category="noise")
 
-    Strategy:
-    1. Try exact match in PHONEME_MAP
-    2. Try fuzzy match (Levenshtein distance ≤ threshold)
-    3. Fall back to NOISE
-
-    Args:
-        raw_text: Lowercase text from the speech recognizer.
-        recognizer_confidence: Recognizer confidence (0.0–1.0).
-
-    Returns:
-        PhonemeResult with canonical phoneme label.
-    """
-    text = raw_text.strip().lower()
-
-    # Empty input → noise
-    if not text:
-        return PhonemeResult(
-            phoneme="NOISE", confidence=0.0,
-            raw_text=raw_text, category="noise"
-        )
-
-    # ── 1. Exact Match ───────────────────────────────────────
-    if text in PHONEME_MAP:
-        phoneme, category = PHONEME_MAP[text]
-        return PhonemeResult(
-            phoneme=phoneme,
-            confidence=recognizer_confidence,
-            raw_text=raw_text,
-            category=category,
-        )
-
-    # ── 2. Fuzzy Match ───────────────────────────────────────
-    # Only attempt for short strings (babbling is typically 1-4 chars)
-    if len(text) <= 5:
-        best_match = None
-        best_distance = settings.phoneme_fuzzy_max_distance + 1
-
-        for key in PHONEME_MAP:
-            dist = levenshtein_distance(text, key)
-            if dist <= settings.phoneme_fuzzy_max_distance and dist < best_distance:
-                best_distance = dist
-                best_match = key
-
-        if best_match is not None:
-            phoneme, category = PHONEME_MAP[best_match]
-            # Reduce confidence for fuzzy matches
-            adjusted_confidence = recognizer_confidence * (1.0 - 0.3 * best_distance)
-            logger.debug("Fuzzy match: '%s' → '%s' (dist=%d)", text, best_match, best_distance)
-            return PhonemeResult(
-                phoneme=phoneme,
-                confidence=adjusted_confidence,
-                raw_text=raw_text,
-                category=category,
-            )
-
-    # ── 3. Multi-word input → take first word ────────────────
-    words = text.split()
-    if len(words) > 1:
-        return extract_phoneme(words[0], recognizer_confidence)
-
-    # ── 4. Fall back to NOISE ────────────────────────────────
-    logger.debug("No phoneme match for: '%s'", text)
+    counts = Counter(phoneme for phoneme, _, _ in matches)
+    phoneme, category, edits = max(matches, key=lambda m: (counts[m[0]], -m[2]))
     return PhonemeResult(
-        phoneme="NOISE", confidence=0.0,
-        raw_text=raw_text, category="noise"
+        phoneme=phoneme,
+        confidence=recognizer_confidence * (1.0 - 0.3 * edits),
+        raw_text=raw_text,
+        category=category,
     )
