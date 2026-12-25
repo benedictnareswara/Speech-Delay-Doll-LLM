@@ -78,6 +78,16 @@ class TestTriggering:
             feed(seg, "SS.")
         assert seg.state is State.SILENT
 
+    @pytest.mark.parametrize("pattern", ["SSS.SS", "S.SSSS", "SSSS.S"])
+    def test_one_flickering_frame_does_not_lose_a_short_sound(self, seg, pattern):
+        # "itu": the closure of the t reads as silence for a frame.
+        feed(seg, "." * 10 + pattern)
+        assert seg.is_speaking
+
+    def test_a_two_frame_gap_starts_the_count_again(self, seg):
+        feed(seg, "SSSS..SSSS")
+        assert seg.state is State.SILENT
+
 
 class TestEndpointing:
     def test_completes_after_trailing_silence(self, seg):
@@ -132,6 +142,15 @@ class TestPreroll:
         # 500 silent frames must not all end up in the utterance.
         assert captured < 100
 
+    def test_audio_is_contiguous_across_an_aborted_burst(self, seg):
+        # Every frame carries its own index, so a gap or a reordering shows.
+        pattern = "." * 10 + "SSS" + ".." + "S" * 10 + "." * 16
+        got = [seg.push(frame(i), c == "S", 0.9) for i, c in enumerate(pattern)][-1]
+        assert got is not None
+        indices = got.audio[::FRAME_SIZE].tolist()
+        onset = 15
+        assert indices == list(range(onset - PREROLL_FRAMES, len(pattern)))
+
 
 class TestUtteranceContents:
     def test_audio_is_int16(self, seg):
@@ -142,6 +161,14 @@ class TestUtteranceContents:
         got = feed(seg, "S" * frames_for_ms(300) + "." * (frames_for_ms(500) + 1), confidence=0.77)
         assert got[0].peak_confidence == pytest.approx(0.77)
         assert 0.0 < got[0].mean_confidence <= 0.77
+
+    def test_an_aborted_burst_does_not_count_towards_confidence(self, seg):
+        # A loud clank, then a hesitant word: the peak decides whether the word
+        # is trusted, so it must be the word's own.
+        feed(seg, "SS..", confidence=0.99)
+        got = feed(seg, "S" * 10 + "." * 16, confidence=0.6)
+        assert got[0].peak_confidence == pytest.approx(0.6)
+        assert got[0].mean_confidence == pytest.approx(0.6)
 
     def test_duration_matches_sample_count(self, seg):
         got = feed(seg, "S" * frames_for_ms(400) + "." * (frames_for_ms(500) + 1))

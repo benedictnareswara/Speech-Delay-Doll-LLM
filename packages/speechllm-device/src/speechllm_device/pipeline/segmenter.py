@@ -16,19 +16,23 @@ State machine, one transition per 512-sample (32 ms) frame:
 
 Two details that matter for toddlers specifically:
 
-* **Pre-roll.** Frames from just *before* the trigger are kept in a ring buffer
-  and prepended to the utterance. VAD needs a few frames to become confident,
-  and without pre-roll the initial consonant — exactly the part that
-  distinguishes "ma" from "a" — is clipped off.
+* **Pre-roll.** The most recent frames are kept in a ring buffer, speech or not,
+  and the ones just *before* the trigger are prepended to the utterance. VAD
+  needs a few frames to become confident, and without pre-roll the initial
+  consonant — exactly the part that distinguishes "ma" from "a" — is clipped off.
 
 * **Minimum speech duration.** A short burst has to persist for min_speech_ms
   before it counts, which rejects door clicks and cutlery without rejecting the
-  genuinely brief sounds these children make.
+  genuinely brief sounds these children make. One non-speech frame inside the
+  burst is forgiven: a stop consonant ("itu", "papa") or a wavering voice dips
+  below the threshold for a frame, and starting the count again there loses the
+  whole word.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
@@ -84,15 +88,16 @@ class Segmenter:
 
     state: State = field(default=State.SILENT, init=False)
     _buffer: list[np.ndarray] = field(default_factory=list, init=False)
-    _preroll: deque[np.ndarray] = field(init=False)
-    _speech_ms: float = field(default=0.0, init=False)
+    # (frame, is_speech, confidence), oldest first. Used only while SILENT.
+    _recent: deque[tuple[np.ndarray, bool, float]] = field(init=False)
+    _trigger_frames: int = field(init=False)
+    _elapsed_ms: float = field(default=0.0, init=False)
     _silence_ms: float = field(default=0.0, init=False)
     _confidences: list[float] = field(default_factory=list, init=False)
-    _candidate: list[np.ndarray] = field(default_factory=list, init=False)
-    _candidate_ms: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
-        self._preroll = deque(maxlen=PREROLL_FRAMES)
+        self._trigger_frames = max(1, math.ceil(self.min_speech_ms / self.frame_ms))
+        self._recent = deque(maxlen=PREROLL_FRAMES + self._trigger_frames + 1)
 
     @property
     def frame_ms(self) -> float:
@@ -113,38 +118,30 @@ class Segmenter:
     def _push_silent(
         self, frame: np.ndarray, is_speech: bool, confidence: float
     ) -> Utterance | None:
-        if not is_speech:
-            # Reset a partial candidate: the burst was too short to qualify.
-            if self._candidate:
-                self._candidate.clear()
-                self._candidate_ms = 0.0
-            self._preroll.append(frame)
+        self._recent.append((frame, is_speech, confidence))
+
+        # Trigger when all but at most one of the frames in the window are speech.
+        recent = list(self._recent)
+        window_start = max(0, len(recent) - (self._trigger_frames + 1))
+        speech = [i for i in range(window_start, len(recent)) if recent[i][1]]
+        if len(speech) < self._trigger_frames:
             return None
 
-        # Speech frame — accumulate toward the min_speech_ms trigger.
-        self._candidate.append(frame)
-        self._candidate_ms += self.frame_ms
-        self._confidences.append(confidence)
-
-        if self._candidate_ms < self.min_speech_ms:
-            return None
-
-        # Triggered. Promote pre-roll + candidate into the live utterance.
-        logger.debug("Speech start (%.0fms, conf=%.2f)", self._candidate_ms, confidence)
+        logger.debug("Speech start (conf=%.2f)", confidence)
+        onset = speech[0]
         self.state = State.SPEAKING
-        self._buffer = list(self._preroll) + self._candidate
-        self._speech_ms = self._candidate_ms
+        self._buffer = [f for f, _, _ in recent[max(0, onset - PREROLL_FRAMES):]]
+        self._confidences = [recent[i][2] for i in speech]
+        self._elapsed_ms = (len(recent) - onset) * self.frame_ms
         self._silence_ms = 0.0
-        self._candidate = []
-        self._candidate_ms = 0.0
-        self._preroll.clear()
+        self._recent.clear()
         return None
 
     def _push_speaking(
         self, frame: np.ndarray, is_speech: bool, confidence: float
     ) -> Utterance | None:
         self._buffer.append(frame)
-        self._speech_ms += self.frame_ms
+        self._elapsed_ms += self.frame_ms
 
         if is_speech:
             self._silence_ms = 0.0
@@ -155,8 +152,8 @@ class Segmenter:
         if self._silence_ms >= self.silence_ms:
             return self._finish(EndReason.SILENCE)
 
-        if self._speech_ms >= self.max_speech_ms:
-            logger.debug("Max utterance length reached, cutting at %.0fms", self._speech_ms)
+        if self._elapsed_ms >= self.max_speech_ms:
+            logger.debug("Max utterance length reached, cutting at %.0fms", self._elapsed_ms)
             return self._finish(EndReason.MAX_LENGTH)
 
         return None
@@ -195,9 +192,7 @@ class Segmenter:
         """Drop all state. Call after playback, alongside SileroVAD.reset()."""
         self.state = State.SILENT
         self._buffer = []
-        self._candidate = []
-        self._candidate_ms = 0.0
-        self._speech_ms = 0.0
+        self._elapsed_ms = 0.0
         self._silence_ms = 0.0
         self._confidences = []
-        self._preroll.clear()
+        self._recent.clear()
